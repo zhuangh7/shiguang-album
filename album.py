@@ -81,6 +81,8 @@ def folder(root,path):
 def shell_item(item):
     return shell.SHCreateItemFromIDList(shell.SHGetIDListFromObject(item._oleobj_),shell.IID_IShellItem)
 
+pulse=lambda n=0:None
+
 def transfer(item,out=None):
     stream = shell_item(item).BindToHandler(None,shell.BHID_Stream,pythoncom.IID_IStream)
     digest = hashlib.sha256()
@@ -90,13 +92,16 @@ def transfer(item,out=None):
         if not block: break
         digest.update(block)
         total += len(block)
+        pulse(len(block))
         if out: out.write(block)
     return total,digest.hexdigest()
 
 def sha(path):
     h = hashlib.sha256()
     with path.open('rb') as f:
-        for chunk in iter(lambda:f.read(2**20),b''): h.update(chunk)
+        for chunk in iter(lambda:f.read(2**20),b''):
+            h.update(chunk)
+            pulse()
     return h.hexdigest()
 
 def inferred_day(name,stamp):
@@ -148,7 +153,7 @@ def store(db,item,rel,clock=None):
     if old and stamp.startswith('20') and old['stamp']==stamp and old['size']==size:
         path = ROOT/old['local']
         if path.is_file() and path.stat().st_size==size: return 0
-    with tempfile.NamedTemporaryFile(dir=ROOT,suffix='.part',delete=False) as output:
+    with tempfile.NamedTemporaryFile(dir=ROOT,prefix=f'sg-import-{os.getpid()}-',suffix='.part',delete=False) as output:
         temp = Path(output.name)
         try:
             count,digest = transfer(item,output)
@@ -183,7 +188,7 @@ def snapshot(src,base,report):
     # A Windows Shell MTP enumerator may finish without reporting an error.
     # Keep the collection alive and finish listing before opening any streams.
     for attempt in range(3):
-        report(f'读取目录 {base} · 正在等待手机返回完整列表（大目录可能需要几分钟）')
+        report(f'读取目录 {base} · 等待手机返回列表')
         items=src.Items()
         count=items.Count
         if count<0:
@@ -196,29 +201,36 @@ def snapshot(src,base,report):
         time.sleep(1)
     raise IOError(f'{base} 目录清单不完整，系统报告 {count} 项，读到 {len(entries)} 项')
 
-def ingest(db,root,report):
+def ingest(db,root,report,one=None,tally=None,strict=False):
     added=scanned=failures=0
-    if not folder(root,'DCIM/Camera'):
+    if tally: scanned,added,failures=tally
+    initial=failures
+    if not one and not folder(root,'DCIM/Camera'):
         raise RuntimeError('相机目录不可访问，请解锁手机并选择传输文件')
     def log(text):
         with (ROOT/'导入记录.log').open('a',encoding='utf8') as out:
             print(time.strftime('%Y-%m-%d %H:%M:%S'),text,file=out)
-    log('开始导入')
-    queue=[(base,None) for base in SOURCES]
+    if not one: log('开始导入')
+    queue=[(one,None)] if one else [(base,None) for base in SOURCES]
     while queue:
         base,entry=queue.pop(0)
         src=entry.GetFolder if entry is not None else folder(root,base)
         if not src:
-            if entry is not None or base in ('DCIM','DCIM/Camera','Pictures'):
+            if strict or entry is not None or base in ('DCIM','DCIM/Camera','Pictures'):
                 raise IOError(f'{base} 未返回目录，已暂停')
             log(f'{base} 不可见')
+            if one: return tally,[],False
             continue
         entries=snapshot(src,base,report)
         log(f'{base} 目录项 {len(entries)}')
+        if not entries and one and strict and db.execute(
+                'select 1 from media where present=1 and instr(rel,?)=1 limit 1',(base+'/',)).fetchone():
+            raise IOError('手机返回空目录，但曾有记录，请核对后重新补扫')
         files=[]
         dirs=[]
         seen=set()
         for item in entries:
+            pulse()
             is_dir=item.IsFolder
             name=item.Name if is_dir else item.ExtendedProperty('System.FileName') or item.Name
             if not name or any(ch in name for ch in '/\\:') or Path(name).is_reserved():
@@ -240,7 +252,9 @@ def ingest(db,root,report):
         order_keys={}
         if len(files)>1:
             report(f'按日期排序 {base} · {len(files)} 项')
-            order_keys={pair[0]:import_order(pair) for pair in files}
+            for pair in files:
+                order_keys[pair[0]]=import_order(pair)
+                pulse()
             files.sort(key=lambda pair:order_keys[pair[0]],reverse=True)
         for index,(rel,item) in enumerate(files,1):
             report(f'{base} · {index}/{len(files)} · 已检查 {scanned} · 新增 {added} · 异常 {failures}')
@@ -253,10 +267,178 @@ def ingest(db,root,report):
                     raise IOError('手机连接中断，已保存进度')
             scanned+=1
         log(f'完成 {base} · 累计检查 {scanned} 新增 {added} 异常 {failures}')
+        if one: return [scanned,added,failures],[path for path,_ in dirs],failures>initial
     if not scanned: raise IOError('没有读取到媒体，检查手机授权后重试')
     msg=f'检查 {scanned}   新增 {added}   异常 {failures}'+('，见导入记录.log' if failures else '')
     log(msg)
     return msg
+
+import subprocess, queue as ipc, collections
+
+# Only the isolated reader touches MTP during an import.
+def reader():
+    global pulse
+    sent=0
+    last=0
+    def emit(*event):
+        print(json.dumps(event),flush=True)
+    def heartbeat(n=0):
+        nonlocal sent,last
+        sent+=n
+        if time.monotonic()-last>=.45:
+            emit('beat',sent)
+            last=time.monotonic()
+    pulse=heartbeat
+    pythoncom.CoInitialize()
+    try:
+        with closing(database()) as db:
+            root=None
+            for line in sys.stdin:
+                base,tally,strict=json.loads(line)
+                try:
+                    if root is None:
+                        root=connect()
+                        if not folder(root,'DCIM/Camera'):
+                            raise RuntimeError('请解锁手机并选择传输文件')
+                    emit('ready')
+                    def note(msg):
+                        emit('progress',msg,sent)
+                    result=ingest(db,root,note,base,tally,strict)
+                    emit('done',result,sent)
+                except Exception as exc:
+                    emit('error',str(exc))
+    finally:
+        pythoncom.CoUninitialize()
+
+def driver_errors(since):
+    import win32evtlog as evt
+    query=evt.EvtQuery('Microsoft-Windows-WPD-MTPClassDriver/Operational',
+        evt.EvtQueryChannelPath | evt.EvtQueryReverseDirection,
+        "*[System[(EventID=1007) and TimeCreated[timediff(@SystemTime) <= %d]]]"%max(1,int((time.time()-since)*1000)))
+    count=0
+    while True:
+        batch=evt.EvtNext(query,64)
+        if not batch: return count
+        count+=len(batch)
+
+def pending():
+    p=ROOT/'待补扫.json'
+    return json.loads(p.read_text('utf8')) if p.exists() else {}
+
+def save_pending(data):
+    p=ROOT/'待补扫.json'
+    tmp=p.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),'utf8')
+    tmp.replace(p)
+    with lock: state['skipped']=dict(data)
+
+def events(proc,q):
+    try:
+        for line in proc.stdout:
+            q.put(json.loads(line))
+    finally:
+        q.put(('error','读取进程已退出'))
+
+def spawn_reader():
+    return subprocess.Popen([sys.executable,'-X','utf8',str(Path(__file__).resolve()),'--reader'],
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+        encoding='utf8',creationflags=subprocess.CREATE_NO_WINDOW)
+
+def guarded_import(db,only=None,timeout=90):
+    todo=pending()
+    explicit=set(todo)
+    queue=list(only if only is not None else SOURCES)
+    for path in queue: todo.setdefault(path,'尚未扫描')
+    save_pending(todo)
+    tally=[0,0,0]
+    proc=None
+    begin=time.time()
+    next_check=0
+    stalled=0
+    def stop():
+        nonlocal proc
+        if proc is None: return
+        try: proc.stdin.close()
+        except OSError: pass
+        try: proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        for part in ROOT.glob(f'sg-import-{proc.pid}-*.part'):
+            try: part.unlink()
+            except OSError: pass
+        proc=None
+    def log(text):
+        with (ROOT/'导入记录.log').open('a',encoding='utf8') as f:
+            print(time.strftime('%Y-%m-%d %H:%M:%S'),text,file=f)
+    log('单独补扫' if only else '开始导入')
+    with lock: state.update(speed=0,progressAt=begin,driver=0,started=begin)
+    try:
+        while queue:
+            base=queue.pop(0)
+            ready=False
+            if proc is None:
+                proc=spawn_reader()
+                q=ipc.Queue()
+                threading.Thread(target=events,args=(proc,q),daemon=True).start()
+                samples=collections.deque()
+                offset=0
+            report('读取目录 '+base+' · 等待手机响应')
+            last=time.monotonic()
+            with lock: state.update(progressAt=time.time(),speed=0)
+            try:
+                proc.stdin.write(json.dumps([base,tally,base in explicit or base not in SOURCES])+'\n')
+                proc.stdin.flush()
+                while True:
+                    now=time.monotonic()
+                    if now>=next_check:
+                        try: errors=driver_errors(begin)
+                        except Exception: errors=None
+                        with lock: state['driver']=errors
+                        next_check=now+5
+                    try: event=q.get(timeout=.5)
+                    except ipc.Empty:
+                        if time.monotonic()-last>=timeout:
+                            raise TimeoutError(f'{timeout} 秒无进展')
+                        continue
+                    kind=event[0]
+                    if kind=='error': raise RuntimeError(event[1])
+                    if kind=='ready': ready=True
+                    else: offset=event[-1]
+                    last=time.monotonic()
+                    samples.append((last,offset))
+                    while len(samples)>1 and last-samples[0][0]>5: samples.popleft()
+                    with lock:
+                        state.update(progressAt=time.time(),speed=round((offset-samples[0][1])/max(.5,last-samples[0][0])/1048576,1))
+                    if kind=='progress':
+                        report(event[1])
+                        counters=re.search(r'已检查 (\d+) · 新增 (\d+) · 异常 (\d+)$',event[1])
+                        if counters: tally=list(map(int,counters.groups()))
+                    if kind!='done': continue
+                    counts,children,failed=event[1]
+                    if counts: tally=counts
+                    if failed: todo[base]='有文件读取失败'
+                    else: todo.pop(base,None)
+                    for child in children: todo.setdefault(child,'尚未扫描')
+                    queue[:0]=[child for child in children if child not in queue]
+                    stalled=0
+                    break
+            except (RuntimeError,OSError) as exc:
+                stop()
+                todo[base]=str(exc)[:200]
+                log('待补扫 '+base+' '+todo[base])
+                stalled+=1
+                if not ready or stalled>=3:
+                    save_pending(todo)
+                    break
+            save_pending(todo)
+    finally:
+        stop()
+    msg='已检查 {} · 新增 {} · 文件异常 {}'.format(*tally)
+    if todo: msg+=f' · {len(todo)} 个目录待补扫'
+    log(msg)
+    return msg
+
 
 def remove_phone(db,root,rows,report):
     for index,row in enumerate(rows,1):
@@ -470,8 +652,37 @@ def start(job,importing=False):
             state.update(task='',busy=False,message=message,revision=state['revision']+1)
     with lock:
         if state['busy']: abort(409)
+        if importing: state.update(progressAt=None)
         state.update(task='import' if importing else 'write',busy=True,message='正在连接设备…')
         threading.Thread(target=worker).start()
+
+def scope_sql(args):
+    path=args.get('folder','')
+    if not isinstance(path,str) or (path and any(part in ('','.','..') for part in path.split('/'))):
+        abort(400)
+    if not path: return '1',()
+    prefix=path+'/'
+    if args.get('tree')=='1':
+        return 'instr(rel,?)=1',(prefix,)
+    return "(instr(rel,?)=1 and instr(substr(rel,?),'/')=0)",(prefix,len(prefix)+1)
+
+@app.get('/folders')
+def albums():
+    groups={}
+    with closing(database()) as db:
+        for key,rel,digest,size,mark,day in db.execute('select rowid,rel,digest,size,mark,day from media'):
+            path=rel.rpartition('/')[0]
+            g=groups.setdefault(path,dict(path=path,count=0,bytes=0,marked=0,maybe=0))
+            g['count']+=1
+            g['bytes']+=size
+            g['marked']+=mark=='delete'
+            g['maybe']+=mark=='maybe'
+            rank=(Path(rel).suffix.lower() in ('.jpg','.jpeg','.png','.webp'),day<=time.strftime('%Y-%m-%d'),day,key)
+            if 'rank' not in g or rank>g['rank']:
+                g.update(rank=rank,id=key,digest=digest)
+    for g in groups.values(): del g['rank']
+    return jsonify(sorted(groups.values(),key=lambda g:(-g['count'],g['path'])))
+
 
 @app.get('/photos')
 def photos():
@@ -487,14 +698,16 @@ def listing(args,db=None):
     order={'big':'size desc','old':'day asc,'+clock+' asc','arrival':'rowid asc'}.get(
         args.get('sort'),"(day='待定') asc,day desc,"+clock+' desc')
     term=args.get('q','').strip()
-    query=' from media where '+where+' and (instr(lower(rel),lower(?)) or instr(day,?))'
+    zone,values=scope_sql(args)
+    params=values+(term,term)
+    query=' from media where '+zone+' and '+where+' and (instr(lower(rel),lower(?)) or instr(day,?))'
     if db is not None:
-        return db.execute('select rowid as id,*'+query+' order by rowid',(term,term)).fetchall()
+        return db.execute('select rowid as id,*'+query+' order by rowid',params).fetchall()
     with closing(database()) as db:
-        stats=db.execute("select count(*),sum(size),sum(present),sum(mark='delete'),sum(mark='maybe'),sum(mark='仅电脑'),sum(digest in (select digest from favorites)),sum(digest in (select digest from favorites where status='queued')) from media").fetchone()
-        count=db.execute('select count(*)'+query,(term,term)).fetchone()[0]
+        stats=db.execute("select count(*),sum(size),sum(present),sum(mark='delete'),sum(mark='maybe'),sum(mark='仅电脑'),sum(digest in (select digest from favorites)),sum(digest in (select digest from favorites where status='queued')) from media where "+zone,values).fetchone()
+        count=db.execute('select count(*)'+query,params).fetchone()[0]
         page=max(0,min(args.get('page',0,type=int),(count-1)//60))
-        rows=db.execute('select rowid as id,rel,day,size,present,mark,digest,(select status from favorites f where f.digest=media.digest) favorite'+query+' order by '+order+',rel desc,rowid limit 60 offset ?',(term,term,page*60))
+        rows=db.execute('select rowid as id,rel,day,size,present,mark,digest,(select status from favorites f where f.digest=media.digest) favorite'+query+' order by '+order+',rel desc,rowid limit 60 offset ?',params+(page*60,))
         return jsonify(items=[dict(r) for r in rows],count=count,page=page,stats=[v or 0 for v in stats])
 
 @app.get('/file/<int:key>/<digest>')
@@ -536,9 +749,10 @@ def selection(db,data):
         return listing(data,db)
     if data.get('scope')!='selected' or not data.get('items'): abort(400)
     rows=[]
+    zone,values=scope_sql(data)
     for item in data['items']:
-        row=db.execute('select rowid as id,* from media where rowid=? and digest=? and rel=?',
-                       (item['id'],item['digest'],item['rel'])).fetchone()
+        row=db.execute('select rowid as id,* from media where rowid=? and digest=? and rel=? and '+zone,
+                       (item['id'],item['digest'],item['rel'])+values).fetchone()
         if row is None: abort(409)
         rows.append(row)
     if len({r['id'] for r in rows})!=len(rows): abort(400)
@@ -555,7 +769,11 @@ def action_api(action):
         if state['busy'] and not (action in ('mark','favorite') and state['task']=='import'):
             return jsonify(error='请等待当前任务完成'),409
         if action=='import':
-            start(lambda db:ingest(db,connect(),report),True)
+            start(guarded_import,True)
+        elif action=='rescan':
+            path=data.get('path')
+            if not isinstance(path,str) or path not in pending(): abort(400)
+            start(lambda db:guarded_import(db,[path]),True)
         elif action=='favorite':
             if data.get('scope')!='selected': abort(400)
             with db:
@@ -579,8 +797,9 @@ def action_api(action):
                 rows=selection(db,data)
                 db.executemany('update media set mark=? where rowid=?',[(mark,r['id']) for r in rows])
             plan=None
-            return jsonify(ok=True,marked=db.execute("select count(*) from media where mark='delete'").fetchone()[0],
-                           maybe=db.execute("select count(*) from media where mark='maybe'").fetchone()[0])
+            zone,values=scope_sql(data)
+            return jsonify(ok=True,marked=db.execute("select count(*) from media where mark='delete' and "+zone,values).fetchone()[0],
+                           maybe=db.execute("select count(*) from media where mark='maybe' and "+zone,values).fetchone()[0])
         elif action=='review':
             rows=selection(db,data)
             if not rows: abort(409)
@@ -650,6 +869,12 @@ def monitor():
         except Exception as exc: report(str(exc))
 
 if __name__=='__main__':
+    if '--reader' in sys.argv:
+        if not CONFIG.is_file():
+            sys.exit('请先完成设备绑定')
+        configure()
+        reader()
+        sys.exit()
     mutex=win32event.CreateMutex(None,False,'Local\\ShiguangAlbumPublic')
     if win32api.GetLastError()==183:
         if '--background' not in sys.argv: webbrowser.open('http://'+HOST+'/')
@@ -657,6 +882,7 @@ if __name__=='__main__':
     configure()
     with closing(database()) as db,db:
         db.execute("update media set mark='' where mark not in ('','仅电脑','delete','maybe')")
+    state.update(skipped=pending())
     logging.getLogger('werkzeug').setLevel(logging.ERROR)
     server=make_server('127.0.0.1',PORT,app,threaded=True)
     threading.Thread(target=monitor,daemon=True).start()

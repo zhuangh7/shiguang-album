@@ -68,10 +68,40 @@ kbd{padding:2px 6px;background:#8883;border-radius:5px;font:13px system-ui}
 #photoMenu hr{border:0;border-top:1px solid #e7eae7;margin:5px}
 #photoMenu small{color:#77827c;font-size:12px}
 #photoMenu button:disabled{opacity:.6}
+aside{overflow-y:auto;scrollbar-width:thin}
+#pickFolder{border-top:1px solid #dadcd3;margin-top:8px;border-radius:0;color:#176552;font-weight:bold}
+#quick{display:grid;gap:2px}
+#quick button{padding:6px 10px;gap:9px;min-width:0;font-size:13px}
+#quick img,.albumCard img{background:#dde6df;object-fit:cover;border-radius:7px;width:30px;height:30px}
+#quick span,.albumCard strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#quick b{color:#577268;font-variant-numeric:tabular-nums}
+#folders{width:960px;max-width:94vw;max-height:86dvh;background:#fbfaf7;padding:0}
+#folders::backdrop{background:#10231d85}
+#folderHead{position:sticky;top:0;padding:22px 26px 14px;background:#fbfaf7;z-index:1;border-bottom:1px solid #e7e8e3}
+#folderHead .flex{justify-content:space-between;flex-wrap:wrap}
+#folderHead h2{margin:0;font-size:22px}
+#folderHead button.on{background:#dbeadf;color:#145c47;font-weight:bold}
+#folderCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:12px;padding:18px 24px 26px}
+.albumCard{display:flex;align-items:center;gap:13px;padding:10px;text-align:left;white-space:normal;border:1px solid #e2e5df;background:white;border-radius:14px;min-width:0}
+.albumCard:hover,.albumCard.on{background:#edf6ef;border-color:#508971}
+.albumCard img{width:70px;height:76px;flex:none;border-radius:9px}
+.albumCard span{display:grid;gap:4px;min-width:0}
+.albumCard small{overflow-wrap:anywhere;color:#64716a;font-size:12px}
+.albumCard small:last-child{color:#246550}
+#locationBar{background:#eaf2ec;color:#155442;padding:4px 10px;border-radius:12px;margin-bottom:18px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px}
+#locationBar button:hover{background:#dae9df}
+#here{overflow-wrap:anywhere;white-space:normal;text-align:left;font-weight:bold}
+#leaveFolder{margin-left:auto}
+@media(max-width:800px){#quick{display:none}#pickFolder{border:0;margin:0}#folderHead{padding:14px}#folderSearch{width:100%}}
 </style>
-<aside><div class="logo"><span class="iris"></span>拾光</div><div id="nav" style="display:contents"></div><div class="end"></div><small>存储位置</small><button id="open">电脑原片目录 ↗</button><button id="bind">绑定移动硬盘</button></aside>
-<main><header><div><h1 id="title">全部照片</h1><div class="sub" id="summary"></div></div><button id="import" class="primary">↓　从手机导入</button></header>
+<aside><div class="logo"><span class="iris"></span>拾光</div><div id="nav" style="display:contents"></div><button id="pickFolder"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18"/></svg>相册与文件夹<b id="folderTotal"></b></button><div id="quick"></div><div class="end"></div><small>存储位置</small><button id="open">电脑原片目录 ↗</button><button id="bind">绑定移动硬盘</button></aside>
+<dialog id="folders" aria-label="相册与文件夹"><div id="folderHead"><div class="flex"><h2>相册与文件夹</h2><div><button id="allFolders">全部照片</button><button id="folderClose" aria-label="关闭">✕</button></div></div>
+<div class="flex"><div><button id="albumTab">相册</button><button id="treeTab">文件夹（含子目录）</button></div><input id="folderSearch" type="search" placeholder="查找相册名称或路径"></div></div><div id="folderCards"></div></dialog>
+<main><div id="locationBar" hidden><button id="here"></button><span>仅在此范围内筛选</span><button id="leaveFolder">返回全部照片　×</button></div><header><div><h1 id="title">全部照片</h1><div class="sub" id="summary"></div></div><button id="import" class="primary">↓　从手机导入</button></header>
 <div id="favoriteInfo" hidden><span id="favNote"></span><button class="outline" id="retryFav">核对并补齐</button></div><div id="status">正在读取图库…</div>
+<div id="telemetry" hidden style="color:#397061;font-size:13px;margin:10px 0"></div>
+<details id="missed" hidden style="margin:14px 0;padding:13px 16px;border-radius:12px;background:#faf0df;color:#764716">
+<summary style="cursor:pointer"></summary><div id="retryList"></div></details>
 <section id="progressBox" hidden>
 <div><strong>本次导入</strong><span id="totals"></span></div>
 <progress id="folderBar" aria-label="当前目录进度"></progress>
@@ -139,7 +169,93 @@ Object.entries(views).forEach(([k,v],i)=>{
  b.innerHTML='<svg class="icon" viewBox="0 0 24 24"><path d="'+icons[i]+'"/></svg>'+v+'<b></b>'
  b.onclick=()=>switchView(k);$('nav').append(b)
 })
-function switchView(k){cursor=0;view=k;page=0;chosen.clear();$('search').value='';load()}
+let folder='',tree='0',albums=[],mode='0',listingTicket=0
+const albumName=path=>({'DCIM/Camera':'相机','Pictures/WeiXin':'微信图片','tencent/MicroMsg/WeiXin':'微信旧目录','Pictures/Screenshots':'截图 · Pictures','DCIM/Screenshots':'截图 · DCIM'}[path]||path.split('/').pop())
+const area=()=>({folder,tree})
+const areaText=()=>folder+(tree==='1'?'（含子目录）':'')
+function chooseAlbum(path='',recursive='0'){
+ if(moving)return
+ $('folders').close()
+ hidePhotoMenu()
+ clearTimeout(timer)
+ folder=path;tree=recursive
+ sessionStorage.setItem('albumPath',JSON.stringify(area()))
+ $('locationBar').hidden=!folder
+ $('here').textContent=areaText()+' ▾'
+ $('search').placeholder=folder?'在当前目录搜索':'搜索月份、文件名或相册'
+ $('vall').childNodes[1].nodeValue=folder?'当前目录':'全部照片'
+ $('review').hidden=true
+ $('grid').replaceChildren()
+ $('bar').hidden=true
+ data={items:[],count:0};viewRows=[]
+ drawQuick()
+ switchView('all')
+ window.scrollTo(0,0)
+}
+function cover(a){
+ const img=document.createElement('img')
+ img.alt='';img.loading='lazy';img.src=url(a)+'?thumb'
+ img.onerror=()=>{img.onerror=null;img.removeAttribute('src')}
+ return img
+}
+function drawQuick(){
+ $('quick').replaceChildren()
+ $('folderTotal').textContent=albums.length||''
+ for(const a of albums.slice(0,5)){
+  const b=document.createElement('button'),label=document.createElement('span'),count=document.createElement('b')
+  b.title=a.path;label.textContent=albumName(a.path);count.textContent=a.count.toLocaleString()
+  b.classList.toggle('on',a.path===folder&&tree==='0')
+  b.append(cover(a),label,count);b.onclick=()=>chooseAlbum(a.path);$('quick').append(b)
+ }
+}
+function drawAlbums(){
+ const list=$('folderCards'),term=$('folderSearch').value.toLowerCase().trim()
+ list.replaceChildren()
+ $('albumTab').classList.toggle('on',mode==='0');$('treeTab').classList.toggle('on',mode==='1')
+ let rows=albums
+ if(mode==='1'){
+  const groups=new Map()
+  for(const a of albums){
+   const parts=a.path.split('/')
+   for(let n=1;n<=parts.length;n++){
+    const path=parts.slice(0,n).join('/')
+    if(!groups.has(path))groups.set(path,{...a,path,count:0,marked:0,maybe:0})
+    const parent=groups.get(path)
+    for(const k of ['count','marked','maybe'])parent[k]+=a[k]
+   }
+  }
+  rows=[...groups.values()].sort((a,b)=>a.path.localeCompare(b.path,'zh-CN'))
+ }
+ for(const a of rows){
+  const title=albumName(a.path)
+  if(!(title+' '+a.path).toLowerCase().includes(term))continue
+  const b=document.createElement('button'),info=document.createElement('span')
+  b.className='albumCard';b.classList.toggle('on',a.path===folder&&tree===mode)
+  const name=document.createElement('strong'),path=document.createElement('small'),stats=document.createElement('small')
+  name.textContent=title;path.textContent=a.path
+  stats.textContent=a.count.toLocaleString()+' 项'+(a.marked?' · 删除 '+a.marked:'')+(a.maybe?' · 待定 '+a.maybe:'')
+  info.append(name,path,stats);b.append(cover(a),info)
+  b.onclick=()=>chooseAlbum(a.path,mode)
+  list.append(b)
+ }
+ if(!list.children.length)list.textContent='没有匹配的相册'
+}
+async function refreshFolders(){
+ const t=++listingTicket,rows=await api('/folders')
+ if(t!==listingTicket)return
+ albums=rows;drawQuick()
+ if($('folders').open)drawAlbums()
+}
+$('here').onclick=$('pickFolder').onclick=()=>{
+ mode=tree;$('folderSearch').value='';drawAlbums();$('folders').showModal();refreshFolders()
+}
+$('albumTab').onclick=()=>{mode='0';drawAlbums()}
+$('treeTab').onclick=()=>{mode='1';drawAlbums()}
+$('folderSearch').oninput=drawAlbums
+$('leaveFolder').onclick=$('allFolders').onclick=()=>chooseAlbum()
+$('folderClose').onclick=()=>$('folders').close()
+
+function switchView(k){$('review').hidden=true;cursor=0;view=k;page=0;chosen.clear();$('search').value='';load()}
 function url(r){return '/file/'+r.id+'/'+r.digest}
 function toggle(r){chosen.has(r.id)?chosen.delete(r.id):chosen.set(r.id,r);paint()}
 function paint(){
@@ -261,7 +377,7 @@ function samePhoto(a,b){
  return a && b && a.id===b.id && a.digest===b.digest && a.rel===b.rel
 }
 function getPage(index){
- return api('/photos?'+new URLSearchParams({view,page:index,q:$('search').value,sort:$('sort').value}))
+ return api('/photos?'+new URLSearchParams({...area(),view,page:index,q:$('search').value,sort:$('sort').value}))
 }
 // Find the exact original even if imports changed its page or a filter shrank.
 async function locate(anchor,guess,delta){
@@ -360,9 +476,11 @@ function tagTile(b,r){
  tag.hidden=!tag.textContent
 }
 function collect(items){
+ const region=area()
  if(!items.length||!items[0]||moving||$('heart').disabled)return
  writing=writing.then(async()=>{
-  const result=await api('/action/favorite',{scope:'selected',items})
+  const result=await api('/action/favorite',{...region,scope:'selected',items})
+  if(folder!==region.folder||tree!==region.tree)return
   const hashes=new Set(items.map(r=>r.digest))
   for(const row of [...data.items,...viewRows])if(hashes.has(row.digest))row.favorite='queued'
   data.items.forEach((r,i)=>tagTile($('grid').children[i],r))
@@ -385,8 +503,10 @@ function single(kind){
  const tile=$('grid').children[cursor]
  if(tile)tagTile(tile,r)
  paint()
+ const region=area()
  writing=writing.then(async()=>{
-  const v=await api('/action/mark',{scope:'selected',items:[r],mark:value})
+  const v=await api('/action/mark',{...region,scope:'selected',items:[r],mark:value})
+  if(folder!==region.folder||tree!==region.tree)return
   $('vmarked').lastChild.textContent=v.marked||''
   $('vmaybe').lastChild.textContent=v.maybe||''
   if(viewer.open)dirty=true
@@ -396,7 +516,7 @@ function single(kind){
 $('drop').onclick=()=>single('delete')
 $('hold').onclick=()=>single('maybe')
 document.addEventListener('keydown',e=>{
- if(!photoMenu.hidden||!data||!data.items.length||e.ctrlKey||e.altKey||e.metaKey||e.isComposing||$('confirm').open||e.target.closest('input,select,textarea,[contenteditable]'))return
+ if($('folders').open||!photoMenu.hidden||!data||!data.items.length||e.ctrlKey||e.altKey||e.metaKey||e.isComposing||$('confirm').open||e.target.closest('input,select,textarea,[contenteditable]'))return
  const key=e.key.toLowerCase()
  const columns=getComputedStyle($('grid')).gridTemplateColumns.split(' ').length
  const delta={a:-1,d:1,w:-columns,s:columns,arrowleft:-1,arrowright:1,arrowup:-columns,arrowdown:columns}[key]
@@ -425,24 +545,24 @@ function render(d){
  const [count,bytes,phone,pending,maybe,legacy]=d.stats;cursor=Math.max(0,Math.min(cursor,d.items.length-1))
  for(const k in views)$('v'+k).classList.toggle('on',view===k)
  $('vmarked').lastChild.textContent=pending||''
- $('title').textContent=views[view]
- $('summary').textContent='本地相册　/　'+count.toLocaleString()+' 项　·　'+size(bytes)
+ $('title').textContent=folder&&view==='all'?albumName(folder):views[view]
+ $('summary').textContent='本地相册　/　'+count.toLocaleString()+' 项　·　'+size(bytes)+(count!==d.count?'　/　匹配 '+d.count.toLocaleString()+' 项':'')
  $('vmaybe').lastChild.textContent=maybe||''
  const favorites=d.stats[6]||0,queued=d.stats[7]||0
  $('vfavorites').lastChild.textContent=favorites||''
  $('favoriteInfo').hidden=view!=='favorites'&&!queued
- $('retryFav').hidden=!favorites
+ $('retryFav').hidden=!!folder||!favorites
  $('retryFav').disabled=busy
  $('favNote').textContent='手机 Pictures / 拾光收藏 · '+favorites+' 项，'+queued+' 项待写入。'+(queued?'连接手机后自动尝试，失败可点核对并补齐。':'仅补缺失项。')
  $('vlegacy').hidden=!legacy
  $('vlegacy').lastChild.textContent=legacy||''
  $('review').hidden=!['marked','maybe','legacy'].includes(view)||!d.count
- $('review').textContent='删除全部筛选结果（'+d.count+'）'
+ $('review').textContent=(folder?'删除目录内筛选结果（':'删除全部筛选结果（')+d.count+'）'
  $('notice').hidden=true
  $('all').disabled=!d.items.length
- $('empty').hidden=!!d.count;$('first').hidden=!!count
- $('emptyTitle').textContent=count?'没有匹配的照片':'把手机里的时光，存到 电脑'
- $('hint').textContent=count?'试试其他月份或相册':'USB 连接手机并选择「传输文件」。首次复制可见媒体，之后只补新增与变化。'
+ $('empty').hidden=!!d.count;$('first').hidden=!!count||!!folder
+ $('emptyTitle').textContent=count||folder?'没有匹配的照片':'把手机里的时光，存到 电脑'
+ $('hint').textContent=count||folder?'试试其他月份或相册':'USB 连接手机并选择「传输文件」。首次复制可见媒体，之后只补新增与变化。'
  $('grid').replaceChildren()
  d.items.forEach((r,i)=>{
    const b=document.createElement('button');b.className='tile';b.dataset.id=r.id;b.title=r.rel
@@ -467,7 +587,7 @@ $('all').onclick=()=>{data.items.forEach(r=>chosen.set(r.id,r));paint()}
 $('clear').onclick=()=>{chosen.clear();paint()}
 async function mark(value){
  await writing
- await api('/action/mark',{scope:'selected',items:[...chosen.values()],mark:value});chosen.clear();await load()
+ await api('/action/mark',{...area(),scope:'selected',items:[...chosen.values()],mark:value});chosen.clear();await load()
 }
 $('mark').onclick=()=>mark('delete');$('later').onclick=()=>mark('maybe');$('undo').onclick=()=>mark('')
 let review
@@ -484,11 +604,15 @@ function describe(){
 }
 document.querySelectorAll('input[name=target]').forEach(b=>b.onchange=describe)
 async function checkDelete(filter,items=[...chosen.values()],label='跨页所选'){
+ const ticket=seq
  await writing
+ if(ticket!==seq)return
  const scope=filter?{scope:'filter',view,q:$('search').value}:{scope:'selected',items}
- review=await api('/action/review',scope)
+ const result=await api('/action/review',{...scope,...area()})
+ if(ticket!==seq)return
+ review=result
  token=review.token
- $('details').textContent=(filter?views[view]+' · 全部匹配页':label)+'，共 '+review.count+' 项（'+size(review.size)+'）'+(review.maybe?'，含待定 '+review.maybe+' 项':'')
+ $('details').textContent=(folder?areaText()+' · ':'全图库 · ')+(filter?views[view]+' · 全部匹配页':label)+'，共 '+review.count+' 项（'+size(review.size)+'）'+(review.maybe?'，含待定 '+review.maybe+' 项':'')
  document.querySelector('input[value=both]').disabled=!review.phone
  document.querySelector('input[value=phone]').disabled=!review.phone
  const def=review.phone?(view==='legacy'?'phone':'both'):'pc'
@@ -526,6 +650,31 @@ function showProgress(s){
  $('folderBar').max=Number(total)
  $('folderBar').value=Number(position)
 }
+let retryKey=''
+function diagnostics(s){
+ const live=s.busy&&s.task==='import'&&s.progressAt
+ const box=$('telemetry')
+ box.hidden=!live
+ if(live){
+  const age=Math.max(0,Math.floor(Date.now()/1000-s.progressAt))
+  box.textContent='USB 读取 '+(age>3?0:s.speed)+' MB/s　·　最后进展 '+age+' 秒前　·　系统 MTP 超时 '+(s.driver??'未知')+' 次　·　90 秒无进展自动跳过'
+ }
+ const rows=Object.entries(s.skipped||{})
+ const key=JSON.stringify([rows,s.busy,live?true:false])
+ if(key===retryKey)return
+ retryKey=key
+ $('missed').hidden=!rows.length
+ $('missed').querySelector('summary').textContent=rows.length+(live?' 个目录待处理':' 个目录待补扫 · 展开查看')
+ $('retryList').replaceChildren()
+ for(const [path,reason] of rows){
+  const row=document.createElement('div'),label=document.createElement('span'),btn=document.createElement('button')
+  row.className='flex';row.style.marginTop='10px'
+  label.textContent=path+' · '+reason;label.style.overflowWrap='anywhere'
+  btn.className='outline';btn.disabled=s.busy;btn.textContent='单独补扫'
+  btn.onclick=async()=>{btn.disabled=true;try{await api('/action/rescan',{path});await poll()}catch(e){btn.disabled=false;alert(e.message)}}
+  row.append(label,btn);$('retryList').append(row)
+ }
+}
 async function poll(){
  try{
  const s=await api('/state')
@@ -534,9 +683,10 @@ async function poll(){
  busy=s.busy
  $('status').textContent=s.message;$('status').classList.toggle('live',busy)
  showProgress(s)
+ diagnostics(s)
  $('bind').textContent=s.bound?'更换备份盘':'绑定移动硬盘'
  for(const k of ['import','first','review','bind','removeSelected','retryFav'])$(k).disabled=busy
- if(photoMenu.hidden && !viewer.open && !moving && !$('confirm').open && (rev!==s.revision || (busy && !page && !document.activeElement.closest('.tile') && !chosen.size && !document.querySelector('dialog[open]') && Date.now()-(window.lastSync||0)>9000))){rev=s.revision;window.lastSync=Date.now();await load()}
+ if(photoMenu.hidden && !viewer.open && !moving && !$('confirm').open && (rev!==s.revision || (busy && !page && !document.activeElement.closest('.tile') && !chosen.size && !document.querySelector('dialog[open]') && Date.now()-(window.lastSync||0)>9000))){if(rev!==undefined&&rev!==s.revision)refreshFolders();rev=s.revision;window.lastSync=Date.now();await load()}
  }catch(e){$('progressBox').hidden=true;$('status').hidden=false;$('status').textContent='本地连接中断，请重新启动拾光'}
 }
 const photoMenu=$('photoMenu')
@@ -579,8 +729,10 @@ photoMenu.onclick=async e=>{
  if(action==='favorite')return collect(items)
  if(action==='remove')return checkDelete(false,items,label)
  const value=action==='reset'?'':action
+ const region=area()
  writing=writing.then(async()=>{
-  const counts=await api('/action/mark',{scope:'selected',items,mark:value})
+  const counts=await api('/action/mark',{...region,scope:'selected',items,mark:value})
+  if(folder!==region.folder||tree!==region.tree)return
   const ids=new Set(items.map(item=>item.id))
   for(const item of [...data.items,...viewRows,...items])if(ids.has(item.id))item.mark=value
   $('vmarked').lastChild.textContent=counts.marked||''
@@ -603,5 +755,8 @@ window.addEventListener('blur',hidePhotoMenu)
 window.addEventListener('resize',hidePhotoMenu)
 window.addEventListener('scroll',hidePhotoMenu)
 viewer.addEventListener('close',hidePhotoMenu)
+const restored=JSON.parse(sessionStorage.getItem('albumPath')||'null')
+if(restored?.folder)chooseAlbum(restored.folder,restored.tree)
+refreshFolders()
 poll();setInterval(poll,1800)
 </script></html>
