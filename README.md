@@ -4,6 +4,10 @@
 
 **Windows 10/11 · Python 3.11–3.13 · USB 文件传输 (MTP) · MIT**
 
+![拾光相册界面，左侧按标记筛选，右侧浏览照片，选中多张后可在底部批量操作](docs/gallery.png)
+
+*界面演示使用模拟图库，示例照片来自 [Unsplash](https://unsplash.com/license)。*
+
 ## 开始使用
 
 下载并解压项目，或克隆仓库。在项目目录打开 PowerShell，运行以下命令。
