@@ -1,0 +1,665 @@
+import os, sys, re, hashlib, sqlite3, tempfile, shutil, threading, time
+from pathlib import Path
+import pythoncom, win32api, win32com.client, win32event
+from win32com.shell import shell
+from PIL import Image, ImageOps
+import webbrowser, secrets, logging, io, json
+from flask import Flask, request, abort, jsonify, send_file, make_response
+
+ROOT = None
+CONFIG = Path(os.environ['LOCALAPPDATA']) / 'ShiguangAlbum' / 'device.json'
+SOURCES = ['DCIM','Pictures','Movies','Download','Android/media','tencent/MicroMsg/WeiXin']
+MEDIA = set('jpg jpeg png gif webp heif heic dng raw avif bmp tif tiff mp4 mov m4v mkv avi 3gp webm mpg mts livp xmp aae'.split())
+MODEL = None
+DEVICE = None
+
+def configure():
+    """Bind one phone and one archive volume on first launch."""
+    global ROOT, MODEL, DEVICE
+    if not CONFIG.exists():
+        print('解锁手机，USB 选择传输文件，确保可在资源管理器中打开 DCIM/Camera。')
+        name = input('输入此电脑中显示的完整手机名称：').strip()
+        phones = [d for d in win32com.client.Dispatch('Shell.Application').NameSpace(17).Items()
+                  if name and d.Name == name and not d.IsFileSystem]
+        if len(phones) != 1 or phones[0].GetFolder.Items().Count != 1:
+            sys.exit('请确认设备名唯一且只有一个内部存储。')
+        if not folder(phones[0].GetFolder.Items().Item(0).GetFolder, 'DCIM/Camera'):
+            sys.exit('找不到相机目录。请检查 USB 模式。')
+        path = Path(input('输入新的本地相册目录（绝对路径，必须为空）：').strip().strip('"'))
+        if not path.is_absolute() or len(path.drive)!=2:
+            sys.exit('请使用本地盘符和完整路径。')
+        path = path.resolve()
+        if path.is_relative_to(Path(__file__).resolve().parent) or (path.exists() and any(path.iterdir())):
+            sys.exit('请选择代码目录之外的空目录。')
+        if input(f'绑定 {name} 到 {path}？输入 YES 确认：') != 'YES':
+            sys.exit('已取消')
+        path.mkdir(parents=True, exist_ok=True)
+        config = dict(model=name, device=hashlib.sha256(phones[0].Path.encode()).hexdigest(),
+                      root=str(path), volume=win32api.GetVolumeInformation(path.anchor)[1])
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        with CONFIG.open('x', encoding='utf8') as handle:
+            json.dump(config, handle, ensure_ascii=False, indent=2)
+    config = json.loads(CONFIG.read_text(encoding='utf8'))
+    ROOT, MODEL, DEVICE = Path(config['root']), config['model'], config['device']
+    if not ROOT.is_dir() or win32api.GetVolumeInformation(ROOT.anchor)[1] != config['volume']:
+        sys.exit('找不到原相册或磁盘身份不匹配，请检查存储位置。')
+
+
+def database():
+    db = sqlite3.connect(ROOT/'目录.sqlite',timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute('pragma journal_mode=WAL')
+    db.execute('pragma synchronous=NORMAL')
+    db.execute('''create table if not exists media(
+      rel text, stamp text, size integer, digest text, local text unique, day text,
+      present integer default 1, mark text default '', primary key(rel,digest))''')
+    db.execute('create index if not exists dates on media(day)')
+    db.execute('create table if not exists capture_clock(local text primary key,clock text)')
+    db.execute('''create table if not exists excluded(
+        rel text, digest text, size integer, stamp text, primary key(rel,digest))''')
+    db.execute('create table if not exists favorites(digest text primary key,status text not null)')
+    db.execute('create index if not exists media_digest on media(digest)')
+    return db
+
+def connect():
+    desktop = win32com.client.Dispatch('Shell.Application')
+    devices = [p for p in desktop.NameSpace(17).Items() if p.Name == MODEL]
+    if len(devices)!=1 or devices[0].GetFolder.Items().Count != 1:
+        raise RuntimeError('请只连接已绑定的手机，解锁并选择传输文件')
+    if hashlib.sha256(devices[0].Path.encode()).hexdigest()!=DEVICE:
+        raise RuntimeError('USB 设备身份发生变化，已停止')
+    return devices[0].GetFolder.Items().Item(0).GetFolder
+
+def folder(root,path):
+    for part in Path(path).parts:
+        item = root.ParseName(part)
+        if not item or not item.IsFolder:
+            return None
+        root = item.GetFolder
+    return root
+
+def shell_item(item):
+    return shell.SHCreateItemFromIDList(shell.SHGetIDListFromObject(item._oleobj_),shell.IID_IShellItem)
+
+def transfer(item,out=None):
+    stream = shell_item(item).BindToHandler(None,shell.BHID_Stream,pythoncom.IID_IStream)
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        block = stream.Read(1024*1024)
+        if not block: break
+        digest.update(block)
+        total += len(block)
+        if out: out.write(block)
+    return total,digest.hexdigest()
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(2**20),b''): h.update(chunk)
+    return h.hexdigest()
+
+def inferred_day(name,stamp):
+    # Numeric IDs in chat filenames may contain unrelated date-like substrings.
+    match=re.search(r'(?<!\d)(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)(?=\D|\d{6}(?:\D|$)|$)',name)
+    candidates=['-'.join(match.groups()) if match else '',stamp[:10]]
+    for date in candidates:
+        try:
+            if date.startswith('20') and date<=time.strftime('%Y-%m-%d') and time.strptime(date,'%Y-%m-%d'):
+                return date
+        except ValueError:
+            continue
+    return '待定'
+
+def import_order(entry):
+    rel,item=entry
+    name=Path(rel).name
+    try:
+        stamp=str(item.ExtendedProperty('System.DateModified') or '')
+        taken=str(item.ExtendedProperty('System.Photo.DateTaken') or '')
+    except Exception:
+        stamp=taken=''
+    day=inferred_day('',taken)
+    if day=='待定':
+        day=inferred_day(name,stamp)
+    named_time=re.search(r'(?<!\d)20\d{6}[_ -]?([0-2]\d[0-5]\d[0-5]\d)',name)
+    clock=taken[11:19].replace(':','') if taken.startswith(day) else ''
+    if not clock:
+        clock=named_time.group(1) if named_time else stamp[11:19].replace(':','')
+    return (day!='待定',day,clock,rel)
+
+def photo_day(path,name,stamp):
+    try:
+        with Image.open(path) as im:
+            value = im.getexif().get_ifd(34665).get(36867,'')
+            if value: return time.strftime('%Y-%m-%d',time.strptime(value[:10],'%Y:%m:%d'))
+    except Exception: pass
+    return inferred_day(name,stamp)
+
+def store(db,item,rel,clock=None):
+    name = Path(rel).name
+    size = int(item.ExtendedProperty('System.Size') or 0)
+    stamp = str(item.ExtendedProperty('System.DateModified') or '')
+    if not size: raise ValueError('长度未知或为空')
+    if stamp.startswith('20') and db.execute(
+        'select 1 from excluded where rel=? and size=? and stamp=?',(rel,size,stamp)).fetchone():
+        return 0
+    old = db.execute('select * from media where rel=? and present=1',(rel,)).fetchone()
+    if old and stamp.startswith('20') and old['stamp']==stamp and old['size']==size:
+        path = ROOT/old['local']
+        if path.is_file() and path.stat().st_size==size: return 0
+    with tempfile.NamedTemporaryFile(dir=ROOT,suffix='.part',delete=False) as output:
+        temp = Path(output.name)
+        try:
+            count,digest = transfer(item,output)
+        except Exception:
+            output.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        if count!=size or sha(temp)!=digest: raise IOError('校验失败')
+        if db.execute('select 1 from excluded where rel=? and digest=?',(rel,digest)).fetchone():
+            return 0
+        day = photo_day(temp,name,stamp)
+        existing = db.execute('select local from media where rel=? and digest=?',(rel,digest)).fetchone()
+        path = ROOT/existing[0] if existing else ROOT/'原片'/day[:7]/rel
+        path.parent.mkdir(exist_ok=True,parents=True)
+        if path.exists() and sha(path)!=digest:
+            if existing: raise IOError('本地原片有变动，已跳过')
+            path = path.with_name(path.stem+'_'+digest[:12]+path.suffix)
+        if path.exists():
+            if sha(path)!=digest: raise IOError('文件冲突')
+        else: temp.rename(path)
+        with db:
+            db.execute("update media set present=0,mark='' where rel=?",(rel,))
+            db.execute('insert or replace into media values(?,?,?,?,?,?,1,?)',
+                       (rel,stamp,size,digest,str(path.relative_to(ROOT)),day,''))
+            if clock is not None:
+                db.execute('insert or replace into capture_clock values(?,?)',(str(path.relative_to(ROOT)),clock))
+        return 1
+    finally: temp.unlink(missing_ok=True)
+
+def snapshot(src,base,report):
+    # A Windows Shell MTP enumerator may finish without reporting an error.
+    # Keep the collection alive and finish listing before opening any streams.
+    for attempt in range(3):
+        report(f'读取目录 {base} · 正在等待手机返回完整列表（大目录可能需要几分钟）')
+        items=src.Items()
+        count=items.Count
+        if count<0:
+            raise IOError(f'{base} 无法取得项目数')
+        report(f'列出 {base} · {count} 个条目')
+        entries=list(iter(items)) if not attempt else [items.Item(i) for i in range(count)]
+        if len(entries)==count==items.Count and all(x is not None for x in entries):
+            if count or base!='DCIM/Camera':
+                return entries
+        time.sleep(1)
+    raise IOError(f'{base} 目录清单不完整，系统报告 {count} 项，读到 {len(entries)} 项')
+
+def ingest(db,root,report):
+    added=scanned=failures=0
+    if not folder(root,'DCIM/Camera'):
+        raise RuntimeError('相机目录不可访问，请解锁手机并选择传输文件')
+    def log(text):
+        with (ROOT/'导入记录.log').open('a',encoding='utf8') as out:
+            print(time.strftime('%Y-%m-%d %H:%M:%S'),text,file=out)
+    log('开始导入')
+    queue=[(base,None) for base in SOURCES]
+    while queue:
+        base,entry=queue.pop(0)
+        src=entry.GetFolder if entry is not None else folder(root,base)
+        if not src:
+            if entry is not None or base in ('DCIM','DCIM/Camera','Pictures'):
+                raise IOError(f'{base} 未返回目录，已暂停')
+            log(f'{base} 不可见')
+            continue
+        entries=snapshot(src,base,report)
+        log(f'{base} 目录项 {len(entries)}')
+        files=[]
+        dirs=[]
+        seen=set()
+        for item in entries:
+            is_dir=item.IsFolder
+            name=item.Name if is_dir else item.ExtendedProperty('System.FileName') or item.Name
+            if not name or any(ch in name for ch in '/\\:') or Path(name).is_reserved():
+                raise IOError(f'{base} 出现不可用文件名')
+            if name.startswith('.'): continue
+            if name in seen: raise IOError(f'{base} 目录返回重复条目，请重试')
+            seen.add(name)
+            rel=base+'/'+name
+            if is_dir:
+                if rel.casefold()==('Pictures/'+FAVORITES).casefold(): continue
+                dirs.append((rel,item))
+            elif name.rsplit('.',1)[-1].lower() in MEDIA:
+                files.append((rel,item))
+        if base=='DCIM' and not any(path=='DCIM/Camera' for path,_ in dirs):
+            raise IOError('DCIM 未列出已知的相机目录，已停止')
+        dirs.sort(key=lambda pair:pair[0]!='DCIM/Camera')
+        queue[0:0]=dirs
+        log(f'{base} 媒体 {len(files)} 子目录 {len(dirs)}')
+        order_keys={}
+        if len(files)>1:
+            report(f'按日期排序 {base} · {len(files)} 项')
+            order_keys={pair[0]:import_order(pair) for pair in files}
+            files.sort(key=lambda pair:order_keys[pair[0]],reverse=True)
+        for index,(rel,item) in enumerate(files,1):
+            report(f'{base} · {index}/{len(files)} · 已检查 {scanned} · 新增 {added} · 异常 {failures}')
+            try:
+                added+=store(db,item,rel,order_keys[rel][2] if order_keys else import_order((rel,item))[2])
+            except Exception as exc:
+                failures+=1
+                log(f'异常 {rel} {exc}')
+                if not folder(root,'DCIM/Camera'):
+                    raise IOError('手机连接中断，已保存进度')
+            scanned+=1
+        log(f'完成 {base} · 累计检查 {scanned} 新增 {added} 异常 {failures}')
+    if not scanned: raise IOError('没有读取到媒体，检查手机授权后重试')
+    msg=f'检查 {scanned}   新增 {added}   异常 {failures}'+('，见导入记录.log' if failures else '')
+    log(msg)
+    return msg
+
+def remove_phone(db,root,rows,report):
+    for index,row in enumerate(rows,1):
+        path = original(row)
+        rel = Path(row['rel'])
+        report(f'正在核验 {index}/{len(rows)}   {rel.name}')
+        parent = folder(root,rel.parent)
+        if not parent or sha(path)!=row['digest']: raise RuntimeError('原片变化或手机目录缺失，已停止')
+        remote = parent.ParseName(rel.name)
+        expected = (row['size'],row['digest'])
+        operation = pythoncom.CoCreateInstance(shell.CLSID_FileOperation,None,pythoncom.CLSCTX_ALL,shell.IID_IFileOperation)
+        if row['present'] and rel.as_posix().startswith(tuple(s+'/' for s in SOURCES)) and '..' not in rel.parts:
+            if not remote or remote.IsFolder or transfer(remote)!=expected:
+                raise RuntimeError('手机文件缺失或已修改，已停止，请重新导入')
+            operation.SetOperationFlags(0x414)
+            operation.DeleteItem(shell_item(remote),None)
+            present=0
+        else: raise ValueError('未知操作')
+        operation.PerformOperations()
+        if operation.GetAnyOperationsAborted(): raise RuntimeError('操作已取消')
+        check=folder(root,rel.parent).ParseName(rel.name)
+        if check:
+            raise RuntimeError('无法确认手机变更，请重新检查')
+        with db:
+            db.execute("update media set present=?,mark='' where local=?",(present,row['local']))
+    return f'已核验并处理 {len(rows)} 项'
+
+def recycle(db,row,exclude):
+    path=original(row)
+    if not path.is_file() or sha(path)!=row['digest']:
+        raise RuntimeError('电脑原片缺失或已更改，请重新检查')
+    # Preserve the exact version excluded by a PC-only cleanup across imports.
+    if exclude:
+        with db:
+            db.execute('insert or replace into excluded values(?,?,?,?)',
+                       (row['rel'],row['digest'],row['size'],row['stamp']))
+    result,aborted=shell.SHFileOperation((0,3,str(path),None,0x40|0x4|0x10|0x400))
+    if result or aborted or path.exists():
+        if exclude and path.exists():
+            with db:
+                db.execute('delete from excluded where rel=? and digest=?',(row['rel'],row['digest']))
+        raise IOError('电脑文件移除未完成，请关闭占用文件的窗口后重试')
+    with db:
+        db.execute('delete from capture_clock where local=?',(row['local'],))
+        db.execute('delete from media where rel=? and digest=?',(row['rel'],row['digest']))
+    if not db.execute('select 1 from media where digest=?',(row['digest'],)).fetchone():
+        (ROOT/'预览'/(row['digest']+'.jpg')).unlink(missing_ok=True)
+
+def cleanup(db,rows,target,report):
+    phone=connect() if target!='pc' and any(r['present'] for r in rows) else None
+    completed=0
+    for row in rows:
+        report(f'清理中 · 完成 {completed} / {len(rows)}')
+        if target!='pc' and row['present']:
+            remove_phone(db,phone,[row],lambda _:None)
+            if target=='both':
+                with db:
+                    db.execute("update media set mark='delete' where local=?",(row['local'],))
+        if target!='phone':
+            recycle(db,row,target=='pc' and row['present'])
+        completed+=1
+    return f'已处理 {completed} 项'
+
+FAVORITES='拾光收藏'
+
+def phone_operation():
+    op=pythoncom.CoCreateInstance(shell.CLSID_FileOperation,None,pythoncom.CLSCTX_ALL,shell.IID_IFileOperation)
+    # Silent, no error dialogs, rename on collision rather than replacing another file.
+    op.SetOperationFlags(0x40c)
+    return op
+
+def find_item(parent,name):
+    for _ in range(12):
+        item=parent.ParseName(name)
+        if item: return item
+        time.sleep(.25)
+    raise IOError('未能核实手机端写入，请重新连接后重试')
+
+def favorite_folder(root):
+    pictures=folder(root,'Pictures')
+    if not pictures: raise IOError('请解锁手机并允许传输文件')
+    album=pictures.ParseName(FAVORITES)
+    if not album:
+        op=phone_operation()
+        op.NewItem(shell_item(pictures.Self),16,FAVORITES,None,None)
+        op.PerformOperations()
+        if op.GetAnyOperationsAborted(): raise IOError('创建收藏相册失败')
+        album=find_item(pictures,FAVORITES)
+    if not album.IsFolder: raise IOError('手机相册名称冲突')
+    return album.GetFolder
+
+def sync_favorites(db,root,report):
+    rows=db.execute("""select m.* from media m join favorites f using(digest)
+                       where f.status='queued' group by m.digest order by m.rel""").fetchall()
+    if not rows: return '没有待写入的收藏'
+    album=favorite_folder(root)
+    existing={}
+    for item in snapshot(album,'Pictures/'+FAVORITES,report):
+        if not item.IsFolder:
+            existing.setdefault(int(item.ExtendedProperty('System.Size') or 0),[]).append(item)
+    copied=skipped=0
+    for i,row in enumerate(rows,1):
+        report(f'写入拾光收藏 · {i}/{len(rows)}')
+        expected=(row['size'],row['digest'])
+        if any(transfer(f)==expected for f in existing.get(row['size'],[])):
+            skipped+=1
+        else:
+            path=original(row)
+            if sha(path)!=row['digest']: raise IOError('原片内容有变化，已停止写入')
+            name=path.name
+            if album.ParseName(name):
+                name=path.stem+'_'+row['digest'][:12]+path.suffix
+            if album.ParseName(name): raise IOError('手机已有同名异内容文件，未覆盖')
+            src=shell.SHCreateItemFromParsingName(str(path),None,shell.IID_IShellItem)
+            op=phone_operation()
+            op.CopyItem(src,shell_item(album.Self),name,None)
+            op.PerformOperations()
+            if op.GetAnyOperationsAborted() or transfer(find_item(album,name))!=expected:
+                raise IOError('手机收藏写入未通过校验，请重试')
+            copied+=1
+        with db:
+            db.execute("update favorites set status='saved' where digest=?",(row['digest'],))
+    return f'拾光收藏 · 新增 {copied} 项，已存在 {skipped} 项'
+
+def queued_count(db):
+    return db.execute("""select count(*) from favorites where status='queued'
+          and digest in (select digest from media)""").fetchone()[0]
+
+
+def mirror(db,drive,report):
+    count=0
+    for row in db.execute('select * from media'):
+        src=original(row)
+        dst=drive/'拾光备份'/src.relative_to(ROOT)
+        if dst.exists() and dst.stat().st_size==row['size'] and sha(dst)==row['digest']: continue
+        if dst.exists(): raise IOError('备份盘有同名冲突，已停止')
+        dst.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dst.parent,delete=False) as f: temp=Path(f.name)
+        try:
+            shutil.copyfile(src,temp)
+            if sha(temp)!=row['digest']: raise IOError('外盘校验失败')
+            temp.rename(dst)
+        finally: temp.unlink(missing_ok=True)
+        count+=1
+        if count%25==1: report(f'移动硬盘已补齐 {count} 项')
+    return f'移动硬盘新增 {count} 项'
+
+
+from contextlib import closing
+from werkzeug.serving import make_server
+
+app = Flask(__name__,static_folder=None)
+app.config['MAX_CONTENT_LENGTH']=16*1024*1024
+PORT=37893
+HOST=f'127.0.0.1:{PORT}'
+TOKEN=secrets.token_hex(24)
+lock=threading.RLock()
+thumbnails=threading.Semaphore(3)
+state=dict(task='',busy=False,message='准备就绪',revision=0)
+last_drive=None
+plan=None
+favorite_retry=threading.Event()
+
+def original(row):
+    path=(ROOT/row['local']).resolve()
+    if not path.is_relative_to((ROOT/'原片').resolve()):
+        raise ValueError('文件不在原片目录')
+    return path
+
+@app.before_request
+def local_only():
+    if request.host!=HOST: abort(403)
+    if request.path in ('/','/healthz'): return
+    if request.cookies.get('album'+str(PORT))!=TOKEN: abort(403)
+    if request.method=='POST' and (request.headers.get('Origin')!='http://'+HOST or request.headers.get('X-Album')!='1'):
+        abort(403)
+
+@app.get('/healthz')
+def health():
+    return jsonify(status='ok',service='album',busy=state['busy'])
+
+@app.get('/')
+def home():
+    if request.headers.get('Sec-Fetch-Site')=='cross-site' and request.headers.get('Sec-Fetch-Mode')!='navigate': abort(403)
+    res=make_response(Path(__file__).with_name('index.html').read_text('utf-8'))
+    res.set_cookie('album'+str(PORT),TOKEN,httponly=True,samesite='Strict')
+    res.headers['Referrer-Policy']='no-referrer'
+    res.headers['Cache-Control']='no-store'
+    res.headers['X-Frame-Options']='DENY'
+    return res
+
+@app.get('/state')
+def status():
+    with lock: return jsonify(**state,bound=(ROOT/'备份盘.txt').exists())
+
+def report(message):
+    with lock: state.update(message=message)
+
+def start(job,importing=False):
+    def worker():
+        global last_drive
+        pythoncom.CoInitialize()
+        try:
+            with closing(database()) as db: message=job(db)
+        except Exception as exc:
+            message='任务中止 · '+str(exc)
+        finally:
+            pythoncom.CoUninitialize()
+        with lock:
+            if importing: last_drive=None
+            state.update(task='',busy=False,message=message,revision=state['revision']+1)
+    with lock:
+        if state['busy']: abort(409)
+        state.update(task='import' if importing else 'write',busy=True,message='正在连接设备…')
+        threading.Thread(target=worker).start()
+
+@app.get('/photos')
+def photos():
+    return listing(request.args)
+
+def listing(args,db=None):
+    filters={'favorites':'digest in (select digest from favorites)','all':'1','phone':'present=1','local':'present=0','marked':"mark='delete'",'maybe':"mark='maybe'",'legacy':"mark='仅电脑'",
+             'video':"lower(substr(rel,-4)) in ('.mp4','.mov','.mkv','.avi','.3gp','.m4v','webm','.mpg','.mts')",
+             'screen':"lower(rel) like '%screen%'"}
+    if args.get('view','all') not in filters: abort(400)
+    where=filters[args.get('view','all')]
+    clock="coalesce((select clock from capture_clock c where c.local=media.local),replace(substr(stamp,12,8),':',''))"
+    order={'big':'size desc','old':'day asc,'+clock+' asc','arrival':'rowid asc'}.get(
+        args.get('sort'),"(day='待定') asc,day desc,"+clock+' desc')
+    term=args.get('q','').strip()
+    query=' from media where '+where+' and (instr(lower(rel),lower(?)) or instr(day,?))'
+    if db is not None:
+        return db.execute('select rowid as id,*'+query+' order by rowid',(term,term)).fetchall()
+    with closing(database()) as db:
+        stats=db.execute("select count(*),sum(size),sum(present),sum(mark='delete'),sum(mark='maybe'),sum(mark='仅电脑'),sum(digest in (select digest from favorites)),sum(digest in (select digest from favorites where status='queued')) from media").fetchone()
+        count=db.execute('select count(*)'+query,(term,term)).fetchone()[0]
+        page=max(0,min(args.get('page',0,type=int),(count-1)//60))
+        rows=db.execute('select rowid as id,rel,day,size,present,mark,digest,(select status from favorites f where f.digest=media.digest) favorite'+query+' order by '+order+',rel desc,rowid limit 60 offset ?',(term,term,page*60))
+        return jsonify(items=[dict(r) for r in rows],count=count,page=page,stats=[v or 0 for v in stats])
+
+@app.get('/file/<int:key>/<digest>')
+def media(key,digest):
+    with closing(database()) as db:
+        row=db.execute('select * from media where rowid=? and digest=?',(key,digest)).fetchone()
+    if not row: abort(404)
+    path=original(row)
+    if not path.is_file(): abort(404)
+    if 'thumb' not in request.args:
+        return send_file(path,conditional=True)
+    cache=ROOT/'预览'/(row['digest']+'.jpg')
+    with thumbnails:
+        if not cache.exists():
+            cache.parent.mkdir(exist_ok=True)
+            try:
+                if path.suffix.lower() in ('.mp4','.mov','.avi','.mkv','.webm','.m4v','.3gp','.mts','.mpg'):
+                    import cv2
+                    video=cv2.VideoCapture(str(path))
+                    try:
+                        ok,frame=video.read()
+                        if not ok: abort(415)
+                        image=Image.fromarray(cv2.cvtColor(frame,cv2.COLOR_BGR2RGB))
+                    finally: video.release()
+                else:
+                    with Image.open(path) as source:
+                        source.thumbnail((540,540))
+                        image=ImageOps.exif_transpose(source).convert('RGB')
+                image.thumbnail((540,540))
+                with tempfile.NamedTemporaryFile(dir=cache.parent,delete=False) as f:
+                    image.save(f,'JPEG',quality=84)
+                os.replace(f.name,cache)
+            except Exception: abort(415)
+    return send_file(cache,max_age=3600)
+
+def selection(db,data):
+    if data.get('scope')=='filter':
+        if data.get('view') not in ('marked','maybe','legacy'): abort(400)
+        return listing(data,db)
+    if data.get('scope')!='selected' or not data.get('items'): abort(400)
+    rows=[]
+    for item in data['items']:
+        row=db.execute('select rowid as id,* from media where rowid=? and digest=? and rel=?',
+                       (item['id'],item['digest'],item['rel'])).fetchone()
+        if row is None: abort(409)
+        rows.append(row)
+    if len({r['id'] for r in rows})!=len(rows): abort(400)
+    return rows
+
+def fingerprint(rows):
+    return hashlib.sha256(json.dumps([list(r) for r in rows]).encode()).hexdigest()
+
+@app.post('/action/<action>')
+def action_api(action):
+    global plan,last_drive
+    data=request.get_json()
+    with lock,closing(database()) as db:
+        if state['busy'] and not (action in ('mark','favorite') and state['task']=='import'):
+            return jsonify(error='请等待当前任务完成'),409
+        if action=='import':
+            start(lambda db:ingest(db,connect(),report),True)
+        elif action=='favorite':
+            if data.get('scope')!='selected': abort(400)
+            with db:
+                db.execute('begin immediate')
+                rows=selection(db,data)
+                if any(Path(r['rel']).suffix.lower() in ('.aae','.xmp') for r in rows):
+                    return jsonify(error='请只选照片或视频'),400
+                db.executemany("insert or replace into favorites values(?,'queued')",[(r['digest'],) for r in rows])
+            favorite_retry.set()
+            return jsonify(ok=True,count=queued_count(db))
+        elif action=='retryFavorites':
+            with db:
+                db.execute("update favorites set status='queued' where digest in (select digest from media)")
+            favorite_retry.set()
+            return jsonify(ok=True,count=queued_count(db))
+        elif action=='mark':
+            mark=data.get('mark')
+            if mark not in ('delete','maybe',''): abort(400)
+            with db:
+                db.execute('begin immediate')
+                rows=selection(db,data)
+                db.executemany('update media set mark=? where rowid=?',[(mark,r['id']) for r in rows])
+            plan=None
+            return jsonify(ok=True,marked=db.execute("select count(*) from media where mark='delete'").fetchone()[0],
+                           maybe=db.execute("select count(*) from media where mark='maybe'").fetchone()[0])
+        elif action=='review':
+            rows=selection(db,data)
+            if not rows: abort(409)
+            plan=(secrets.token_hex(20),fingerprint(rows),time.time()+300,data)
+            return jsonify(token=plan[0],favorites=sum(bool(db.execute('select 1 from favorites where digest=?',(r['digest'],)).fetchone()) for r in rows),count=len(rows),size=sum(r['size'] for r in rows),
+                           phone=sum(r['present'] for r in rows),phoneSize=sum(r['size'] for r in rows if r['present']),
+                           maybe=sum(r['mark']=='maybe' for r in rows))
+        elif action=='remove':
+            target=data.get('target')
+            if target not in ('both','pc','phone'): abort(400)
+            if not plan or data.get('token')!=plan[0] or time.time()>plan[2]:
+                return jsonify(error='清单已过期，请重新核对'),409
+            rows=selection(db,plan[3])
+            if plan[1]!=fingerprint(rows): return jsonify(error='清单已变化，请重新核对'),409
+            if target=='phone': rows=[r for r in rows if r['present']]
+            if not rows: abort(409)
+            plan=None
+            start(lambda db:cleanup(db,rows,target,report))
+        elif action=='bind':
+            drives=available()
+            if data.get('drive') not in drives: return jsonify(error='请先接入指定移动硬盘'),400
+            (ROOT/'备份盘.txt').write_text(str(drives[data['drive']][1]))
+            last_drive=None
+        elif action=='open': os.startfile(ROOT)
+        else: abort(404)
+    return jsonify(ok=True)
+
+def available():
+    drives={}
+    for drive in win32api.GetLogicalDriveStrings().strip(chr(0)).split(chr(0)):
+        if drive[:2].upper() in (os.environ.get('SystemDrive','C:').upper(),ROOT.drive.upper()): continue
+        try:
+            if shutil.disk_usage(drive).total>1024**3:
+                drives[drive]=win32api.GetVolumeInformation(drive)[:2]
+        except Exception: continue
+    return drives
+
+@app.get('/drives')
+def drives():
+    return jsonify({d:v[0] for d,v in available().items()})
+
+def monitor():
+    global last_drive
+    failed_batch=None
+    while True:
+        time.sleep(5)
+        try:
+            if state['busy']: continue
+            with lock,closing(database()) as db:
+                if state['busy']: continue
+                batch=db.execute("select max(rowid),count(*) from favorites where status='queued' and digest in (select digest from media)").fetchone()
+                if batch[1] and (tuple(batch)!=failed_batch or favorite_retry.is_set()):
+                    favorite_retry.clear()
+                    failed_batch=tuple(batch)
+                    start(lambda db:sync_favorites(db,connect(),report))
+                    continue
+                if not batch[1]: failed_batch=None
+            binding=ROOT/'备份盘.txt'
+            if not binding.exists() or state['busy']: continue
+            serial=binding.read_text()
+            drive=next((d for d,v in available().items() if str(v[1])==serial),None)
+            with lock:
+                if state['busy']: continue
+                if drive and last_drive!=drive:
+                    start(lambda db:mirror(db,Path(drive),report))
+                last_drive=drive
+        except Exception as exc: report(str(exc))
+
+if __name__=='__main__':
+    mutex=win32event.CreateMutex(None,False,'Local\\ShiguangAlbumPublic')
+    if win32api.GetLastError()==183:
+        if '--background' not in sys.argv: webbrowser.open('http://'+HOST+'/')
+        sys.exit()
+    configure()
+    with closing(database()) as db,db:
+        db.execute("update media set mark='' where mark not in ('','仅电脑','delete','maybe')")
+    logging.getLogger('werkzeug').setLevel(logging.ERROR)
+    server=make_server('127.0.0.1',PORT,app,threaded=True)
+    threading.Thread(target=monitor,daemon=True).start()
+    if '--background' not in sys.argv: webbrowser.open('http://'+HOST+'/')
+    print('拾光运行中。关闭此窗口会停止服务，请等待传输完成。')
+    server.serve_forever()
