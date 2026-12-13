@@ -24,6 +24,8 @@ body:has(#preview[open]){overflow:hidden}
 #position{margin-left:auto}
 #full{position:relative;overflow:hidden;display:grid;place-items:center;user-select:none;color:#b9c0c1;touch-action:none}
 #full img{position:absolute;max-width:none;max-height:none;transform-origin:center;cursor:zoom-in;will-change:transform}
+#full canvas{width:100%;height:100%;position:absolute;object-fit:contain;pointer-events:none}
+#full[data-loading]::after{content:'正在读取原图…';position:absolute;bottom:18px;background:#101213cc;color:#fff;padding:7px 14px;border-radius:18px;font-size:13px}
 #full video{width:100%;height:100%;min-height:0;object-fit:contain}
 #preview .flip{position:absolute;top:50%;transform:translateY(-50%);width:46px;height:46px;background:#242728b8;box-shadow:0 0 0 1px #ffffff25;backdrop-filter:blur(10px)}
 #preview .flip:hover:not(:disabled){background:#485052}
@@ -315,6 +317,7 @@ function chooseAlbum(path='',recursive='0',restore=null){
  $('search').placeholder=folder?'在当前目录搜索':'搜索月份、文件名或相册'
  $('vall').childNodes[1].nodeValue=folder?'当前目录':'全部照片'
  $('review').hidden=true
+ thumbObserver.disconnect();visibleThumbs.clear()
  $('grid').replaceChildren()
  $('bar').hidden=true
  data={items:[],count:0};viewRows=[]
@@ -489,7 +492,7 @@ function traceStart(delta=0,event){
  const start=performance.now(),input=event?Math.max(0,Math.round(start-event.timeStamp)):0
  const row={at:Date.now(),delta,input,page:page+1,source:'none',phase:'start',
   cpu:Math.round(budget.cpu??-1),free:Math.round(budget.available??-1),busy:+!!busy,
-  used:Math.round(used/MiB),cap:Math.round(rawCap()/MiB),pending:inFlight.size}
+  used:Math.round(used/MiB),cap:Math.round(rawCap()/MiB),pending:inFlight.size,thumbs:readingThumbs}
  let tick=start,done=false
  function phase(name){
   const now=performance.now()
@@ -532,6 +535,7 @@ async function traceView(){
    line.textContent=new Date(r.at).toLocaleTimeString('zh-CN',{hour12:false})+'  '+(r.delta<0?'←':r.delta?'→':'打开')+'  '+labels[r.source]+' · '+r.total+' ms '+(labels[r.result]||'')
    const detail=document.createElement('small')
    detail.textContent=stages.map(k=>(k==='decode'&&['direct','fallback'].includes(r.source)?'直读及解码':labels[k])+' '+r[k]).join(' · ')||'不足 1 ms'
+   if(r.headers!=null)detail.textContent+=' ｜ '+(r.queue==null?'等响应头 '+r.headers:'请求前 '+r.queue+' · 首字节 '+r.ttfb)+' · 接收 '+(r.transfer??'…')+' · 并发缩略图 '+r.thumbs
    line.append(detail);out.append(line)
   }
  }catch{out.textContent='日志暂时无法读取，请稍后重试。'}
@@ -540,7 +544,9 @@ async function traceView(){
 function preview(i,trace=traceStart()){
  activeTrace?.finish('cancel')
  activeTrace=trace
- if(!viewer.open){
+ const opening=!viewer.open
+ delete stage.dataset.loading
+ if(opening){
   ++seq
   clearTimeout(timer)
   viewer.showModal()
@@ -560,7 +566,10 @@ function preview(i,trace=traceStart()){
  const ticket=++frameTicket
  const live=()=>viewer.open&&ticket===frameTicket
  const controls=viewer.querySelector('.viewerBottom')
+ let previewTimer
  function ready(){
+  clearTimeout(previewTimer)
+  delete stage.dataset.loading
   trace.phase('display')
   requestAnimationFrame(()=>requestAnimationFrame(()=>trace.finish(live()?'ok':'cancel')))
   controls.inert=false
@@ -602,13 +611,23 @@ function preview(i,trace=traceStart()){
   elem.frameKey=key;elem.fileBytes=Number(r.size)||0
   controls.inert=true;stage.setAttribute('aria-busy','true')
   elem.draggable=false;elem.decoding='async';elem.fetchPriority='high'
+  if(opening&&!reuse)previewTimer=setTimeout(()=>{
+   if(!live()||!stage.hasAttribute('aria-busy'))return
+   stage.dataset.loading=''
+   const tile=$('grid').children[i],img=tile?.querySelector('img')
+   if(!img?.naturalWidth||+tile.dataset.id!==r.id)return
+   const canvas=document.createElement('canvas')
+   canvas.width=img.naturalWidth;canvas.height=img.naturalHeight
+   canvas.getContext('2d')?.drawImage(img,0,0)
+   stage.replaceChildren(canvas)
+  },120)
   async function show(){
    let asset=cached(key)
    if(!asset&&prefs.adaptive&&r.size>0&&r.size<=32*MiB){
     const job=inFlight.get(key)
     trace.row.source=job?(job.demand?'pending':'prefetch'):'fetch'
     trace.phase('read')
-    asset=await requestAsset(key,r.size,true)
+    asset=await requestAsset(key,r.size,true,trace)
    }else if(asset)trace.row.source='cache'
    if(!live())return
    trace.phase('decode')
@@ -868,7 +887,7 @@ function stopWarming(){
 function setBudget(info){
  const old=budget.level
  budget=info||{level:0}
- trimPool();resourceLine()
+ trimPool();resourceLine();pumpThumbs()
  if(!budget.level||busy||document.hidden||navigator.connection?.saveData){stopWarming();return}
  if(old<2&&budget.level>=2&&data?.items?.length&&!viewer.open)warmPages()
 }
@@ -899,7 +918,7 @@ function activeJobs(){
  for(const j of inFlight.values())if(!j.demand)n++
  return n
 }
-function requestAsset(key,expected,demand=false){
+function requestAsset(key,expected,demand=false,trace){
  const hit=cached(key,demand)
  if(hit)return Promise.resolve(hit)
  const running=inFlight.get(key)
@@ -915,10 +934,20 @@ function requestAsset(key,expected,demand=false){
  inFlight.set(key,job)
  job.promise=(async()=>{
   try{
-   const res=await fetch(key,{signal:job.ctrl.signal,priority:demand?'high':'low',cache:'force-cache'})
+   const res=await fetch(key,{signal:job.ctrl.signal,priority:demand?'high':'low',headers:demand?{}:{'X-Album-Warm':'1'},cache:'force-cache'})
+   const headersAt=performance.now()
+   if(trace)trace.row.headers=Math.round(headersAt-start)
    const bytes=Number(res.headers.get('Content-Length'))
    if(!res.ok||!bytes||bytes>expected){job.ctrl.abort();return null}
    const blob=await res.blob()
+   if(trace){
+    trace.row.transfer=Math.round(performance.now()-headersAt)
+    const timings=performance.getEntriesByName(res.url||'').at(-1)
+    if(timings?.requestStart&&timings.startTime>=start-1){
+     trace.row.queue=Math.round(timings.requestStart-timings.startTime)
+     trace.row.ttfb=Math.round(timings.responseStart-timings.requestStart)
+    }
+   }
    if(job.ctrl.signal.aborted||blob.size!==bytes)return null
    if(performance.now()-start>900)throttleUntil=performance.now()+4000
    return keep(key,blob,blob.size)
@@ -926,14 +955,62 @@ function requestAsset(key,expected,demand=false){
   finally{
    reserved-=expected
    if(inFlight.get(key)===job)inFlight.delete(key)
+   pumpThumbs()
   }
  })()
  return job.promise
 }
+// Rank pending work at dispatch time so a scroll or focus change takes effect immediately.
+const visibleThumbs=new Set()
+let readingThumbs=0,thumbLatency=0
+const thumbObserver=new IntersectionObserver(entries=>{
+ for(const {target,isIntersecting} of entries){
+  if(isIntersecting&&target.isConnected&&!target.hasAttribute('src'))visibleThumbs.add(target)
+  else visibleThumbs.delete(target)
+ }
+ pumpThumbs()
+},{rootMargin:'180px 0px'})
+function thumbRank(img){
+ const tile=img.parentElement
+ if(tile.matches(':hover')||tile===document.activeElement)return 0
+ const rect=tile.getBoundingClientRect()
+ return rect.bottom>0&&rect.top<innerHeight?1:2
+}
+function pumpThumbs(){
+ if(viewer.open||document.hidden||!visibleThumbs.size)return
+ // Leave room for a foreground request on this origin even under heavy scrolling.
+ const tier=busy||navigator.connection?.saveData?0:budget.level
+ const capacity=Math.max(1,Math.min(5,2+tier)-(thumbLatency>450?2:thumbLatency>220?1:0)-inFlight.size)
+ if(readingThumbs>=capacity)return
+ const queue=[]
+ for(const img of visibleThumbs){
+  if(!img.isConnected||img.hasAttribute('src'))visibleThumbs.delete(img)
+  else queue.push({img,rank:thumbRank(img)})
+ }
+ for(const {img,rank} of queue.sort((a,b)=>a.rank-b.rank)){
+  if(readingThumbs>=capacity)break
+  if(rank===2&&readingThumbs)break
+  visibleThumbs.delete(img)
+  thumbObserver.unobserve(img)
+  readingThumbs++
+  const started=performance.now()
+  img.onload=img.onerror=()=>{
+   img.onload=img.onerror=null
+   readingThumbs--
+   const elapsed=performance.now()-started
+   thumbLatency=thumbLatency?thumbLatency*.8+elapsed*.2:elapsed
+   pumpThumbs()
+  }
+  img.loading='eager';img.fetchPriority=['high','auto','low'][rank];img.src=img.thumbKey
+ }
+}
 function showThumb(img,r){
  const key=url(r)+'?thumb',hit=cached(key)
- img.src=hit?objectSrc(hit):key
- if(hit)img.onerror=()=>{img.onerror=null;img.src=key}
+ img.thumbKey=key
+ if(hit){
+  img.onerror=()=>{img.onerror=null;img.removeAttribute('src');thumbObserver.observe(img)}
+  img.src=objectSrc(hit)
+ }else thumbObserver.observe(img)
 }
 let lastGridPage=0,gridDirection=1
 function warmPages(){
@@ -945,11 +1022,15 @@ function warmPages(){
  const key=memoryKey(),pos=page,stamp=generation
  const active=()=>nearToken===ticket&&stamp===generation&&key===memoryKey()&&pos===page&&!viewer.open&&allowed()&&budget.level>=2
  nearTimer=setTimeout(async()=>{
+  async function yieldToGrid(){
+   while(active()&&(readingThumbs||visibleThumbs.size))await new Promise(resolve=>setTimeout(resolve,100))
+   return active()
+  }
   const cfg=limits(rawCap()/MiB),depth=budget.level===3?cfg.pages:Math.ceil(cfg.pages/2)
   const pages=[]
   for(let dist=1;dist<=depth;dist++)for(const sign of [gridDirection,-gridDirection]){
    const n=pos+sign*dist
-   if(!active())return
+   if(!await yieldToGrid())return
    if(n<0||n*pageSize>=data.count)continue
    try{
     const d=await getPage(n,false,true)
@@ -957,7 +1038,7 @@ function warmPages(){
    }catch{}
   }
   for(let i=0;i<cfg.thumbs;i++)for(const rows of pages){
-   if(!active())return
+   if(!await yieldToGrid())return
    const r=rows[i]
    if(!r||pool.has(url(r)+'?thumb'))continue
    await requestAsset(url(r)+'?thumb',512*1024)
@@ -1013,6 +1094,7 @@ function warmPhotos(i){
  const pages=new Map([[page,viewRows]])
  async function pump(){
   if(!active()||!queue.length||considered>=plan.depth)return
+  if(stage.hasAttribute('aria-busy')){photoTimer=setTimeout(pump,80);return}
   const wait=requestAfter-performance.now()
   if(activeJobs()>=plan.parallel||wait>0){photoTimer=setTimeout(pump,Math.max(50,wait));return}
   while(queue.length&&considered<plan.depth){
@@ -1039,7 +1121,7 @@ function warmPhotos(i){
 document.addEventListener('visibilitychange',()=>{
  if(document.hidden){discard('previous-frame');discard('ahead-frame');stopWarming()}
  else if(viewer.open)warmPhotos(current)
- else if(data)warmPages()
+ else if(data){pumpThumbs();warmPages()}
 })
 function pagerUI(){
  const total=Math.max(1,Math.ceil(data.count/pageSize))
@@ -1141,6 +1223,7 @@ viewer.onclose=async()=>{
   const img=tile.querySelector('img'),row=data.items[index]
   if(img&&!img.hasAttribute('src')&&row&&+tile.dataset.id===row.id)showThumb(img,row)
  }
+ pumpThumbs();warmPages()
  const i=data.items.findIndex(r=>samePhoto(r,anchor))
  if(i>=0)cursor=i
  focusTile()
@@ -1296,6 +1379,7 @@ function render(d){
  $('empty').hidden=!!d.count;$('first').hidden=!!count||!!folder||$('kind').value!=='all'
  $('emptyTitle').textContent=count||folder||$('kind').value!=='all'?($('kind').value==='video'?'没有匹配的视频':'没有匹配的照片'):'把手机里的时光，存到 电脑'
  $('hint').textContent=count||folder||$('kind').value!=='all'?'试试切换媒体类型、月份或相册':'USB 连接手机并选择「传输文件」。首次复制可见媒体，之后只补新增与变化。'
+ thumbObserver.disconnect();visibleThumbs.clear()
  $('grid').replaceChildren()
  d.items.forEach((r,i)=>{
    const b=document.createElement('button');b.className='tile';b.dataset.id=r.id;b.title=r.rel
@@ -1303,7 +1387,8 @@ function render(d){
    const img=b.firstChild;img.alt=r.rel.split('/').pop()
    if(!viewer.open)showThumb(img,r)
    tagTile(b,r)
-   b.onfocus=()=>{if(!viewer.open)cursor=i}
+   b.onfocus=()=>{if(!viewer.open){cursor=i;pumpThumbs()}}
+   b.onpointerenter=pumpThumbs
    b.querySelector('span').textContent=r.day+'　'+size(r.size)
    b.oncontextmenu=e=>showPhotoMenu(e,r,i)
    b.onclick=e=>e.target.tagName==='EM'?toggle(r):preview(i)
@@ -1316,6 +1401,7 @@ $('kind').onchange=()=>{
  clearTimeout(timer);hidePhotoMenu()
  setKind($('kind').value)
  chosen.clear();page=rememberedPage();cursor=0;viewRows=[];data={items:[],count:0}
+ thumbObserver.disconnect();visibleThumbs.clear()
  $('grid').replaceChildren();$('bar').hidden=true;$('review').hidden=true
  $('kind').blur()
  load()

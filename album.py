@@ -595,7 +595,7 @@ def mirror(db,drive,report):
     return f'移动硬盘新增 {count} 项'
 
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from werkzeug.serving import make_server
 
 app = Flask(__name__,static_folder=None)
@@ -604,7 +604,47 @@ PORT=37893
 HOST=f'127.0.0.1:{PORT}'
 TOKEN=secrets.token_hex(24)
 lock=threading.RLock()
-thumbnails=threading.Semaphore(3)
+class MediaQueue:
+    """Foreground reads bypass workers. Waiting jobs run in priority/FIFO order."""
+    def __init__(self, workers):
+        self.workers = workers
+        self.condition = threading.Condition()
+        self.foreground = 0
+        self.running = 0
+        self.waiting = []
+        self.sequence = 0
+
+    def begin_read(self):
+        with self.condition:
+            self.foreground += 1
+
+    def end_read(self):
+        with self.condition:
+            self.foreground -= 1
+            self.condition.notify_all()
+
+    @contextmanager
+    def worker(self, background):
+        with self.condition:
+            self.sequence += 1
+            job = (int(background), self.sequence)
+            self.waiting.append(job)
+            try:
+                self.condition.wait_for(lambda: not self.foreground and
+                    self.running < self.workers and job == min(self.waiting))
+                self.running += 1
+            finally:
+                self.waiting.remove(job)
+                self.condition.notify_all()
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.running -= 1
+                self.condition.notify_all()
+
+media_queue = MediaQueue(3)
+
 state=dict(task='',busy=False,message='准备就绪',revision=0)
 last_drive=None
 plan=None
@@ -628,7 +668,7 @@ def local_only():
 trace_dir = Path(os.environ['LOCALAPPDATA']) / 'ShiguangHub' / 'logs'
 trace_lock = threading.Lock()
 trace_limit = 8 * 1024 * 1024
-trace_fields = set('at id delta page bytes input write locate render read decode display total cpu free used cap pending busy'.split())
+trace_fields = set('at id delta page bytes input write locate render read decode display total cpu free used cap pending busy thumbs headers transfer queue ttfb'.split())
 
 @app.route('/diagnostics', methods=['GET','POST'])
 def diagnostics():
@@ -891,6 +931,27 @@ def listing(args,db=None):
 
 @app.get('/file/<int:key>/<digest>')
 def media(key,digest):
+    warm = request.headers.get('X-Album-Warm') == '1'
+    if 'thumb' in request.args:
+        return serve_media(key,digest,warm)
+    if warm:
+        with media_queue.worker(True):
+            return serve_media(key,digest,warm)
+    media_queue.begin_read()
+    try:
+        res = serve_media(key,digest,warm)
+        # Keep priority through the original image transfer, never across video playback.
+        if res.mimetype.startswith('image/') and request.method == 'GET':
+            res.direct_passthrough = False
+            res.call_on_close(media_queue.end_read)
+        else:
+            media_queue.end_read()
+        return res
+    except BaseException:
+        media_queue.end_read()
+        raise
+
+def serve_media(key,digest,warm):
     with closing(open_reader()) as db:
         row=db.execute('select * from media where rowid=? and digest=?',(key,digest)).fetchone()
     if not row: abort(404)
@@ -903,7 +964,7 @@ def media(key,digest):
     fast=thumb_response(digest)
     if fast is not None: return fast
     cache=ROOT/'预览'/(row['digest']+'.jpg')
-    with thumbnails:
+    with media_queue.worker(warm):
         if not cache.exists():
             cache.parent.mkdir(exist_ok=True)
             try:
