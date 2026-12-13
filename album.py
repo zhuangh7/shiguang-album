@@ -624,6 +624,55 @@ def local_only():
     if request.method=='POST' and (request.headers.get('Origin')!='http://'+HOST or request.headers.get('X-Album')!='1'):
         abort(403)
 
+# Bounded local diagnostics. Only fixed metrics and short status codes are accepted.
+trace_dir = Path(os.environ['LOCALAPPDATA']) / 'ShiguangHub' / 'logs'
+trace_lock = threading.Lock()
+trace_limit = 8 * 1024 * 1024
+trace_fields = set('at id delta page bytes input write locate render read decode display total cpu free used cap pending busy'.split())
+
+@app.route('/diagnostics', methods=['GET','POST'])
+def diagnostics():
+    paths = [trace_dir / ('viewer-%d.jsonl' % n) for n in range(4)]
+    if request.method == 'POST':
+        if not request.content_length or request.content_length > 32768: abort(413)
+        rows = request.get_json()
+        if not isinstance(rows,list) or not 1 <= len(rows) <= 32: abort(400)
+        lines = []
+        for row in rows:
+            if not isinstance(row,dict): abort(400)
+            clean = {k:v for k,v in row.items() if k in trace_fields and type(v) is int and abs(v)<10**15}
+            for k in ('source','phase','result'):
+                v = row.get(k)
+                if not isinstance(v,str) or not re.fullmatch('[a-z-]{1,24}',v): abort(400)
+                clean[k]=v
+            if not {'at','total'} <= clean.keys(): abort(400)
+            lines.append(json.dumps(clean,separators=(',',':'))+'\n')
+        block = ''.join(lines).encode('ascii')
+        with trace_lock:
+            trace_dir.mkdir(parents=True,exist_ok=True)
+            if paths[0].exists() and paths[0].stat().st_size+len(block)>trace_limit:
+                for i in (2,1,0):
+                    if paths[i].exists(): paths[i].replace(paths[i+1])
+            with paths[0].open('ab') as out: out.write(block)
+        return '',204
+    export = request.args.get('export')=='1'
+    with trace_lock:
+        parts=[]
+        for path in paths:
+            if not path.exists(): continue
+            with path.open('rb') as src:
+                if not export: src.seek(max(0,path.stat().st_size-65536))
+                parts.append(src.read())
+            if not export and sum(part.count(b'\n') for part in parts)>=100: break
+    blob=b''.join(reversed(parts))
+    if export:
+        res=send_file(io.BytesIO(blob),mimetype='application/x-ndjson',as_attachment=True,download_name='shiguang-viewer.jsonl')
+    else:
+        res=app.response_class(b'\n'.join(blob.splitlines()[-100:]),mimetype='application/x-ndjson')
+    res.headers['Cache-Control']='no-store'
+    return res
+
+
 @app.get('/healthz')
 def health():
     return jsonify(status='ok',service='album',busy=state['busy'])

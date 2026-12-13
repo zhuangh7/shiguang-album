@@ -10,7 +10,7 @@
 #progressBox small{display:block;color:#546d63;margin-top:9px}
 
 body:has(#preview[open]){overflow:hidden}
-#preview{width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border-radius:0;background:#101213;color:#f5f6f6;overflow:hidden;color-scheme:dark}
+#preview{outline:none;width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border-radius:0;background:#101213;color:#f5f6f6;overflow:hidden;color-scheme:dark}
 #preview[open]{display:grid;grid-template-rows:60px minmax(0,1fr) 76px}
 #preview::backdrop{background:#101213}
 #preview button{display:inline-flex;align-items:center;justify-content:center;gap:7px;color:#f4f5f5;border-radius:50%;width:38px;height:38px;padding:0;transition:background .15s}
@@ -188,6 +188,12 @@ nav>.flex{flex-wrap:wrap}
 .logTicks span:last-child{transform:translateX(calc(-100% + 8px))}
 #prefPanel2 .prefItem{padding:14px 0}
 #prefPanel2 .prefItem small{display:block;margin-top:4px}
+#traceRefresh{background:#deeee6;color:#16563e;padding:8px 14px}
+#prefPanel4 a{color:#146451}
+#traceRows{font-variant-numeric:tabular-nums}
+#traceRows div{padding:11px 0;border-top:1px solid #e4eae5}
+#traceRows small{display:block;margin-top:4px;color:#627269}
+#traceRows .traceSlow{color:#aa481b;font-weight:600}
 #prefPanel2 .prefNote{font-variant-numeric:tabular-nums}
 @media(max-width:480px){.logTicks span:nth-child(4){visibility:hidden}}
 </style>
@@ -465,7 +471,75 @@ $('plus').onclick=()=>zoom(scale*1.35)
 $('percent').onclick=()=>zoom(1)
 $('fit').onclick=()=>zoom(minimum)
 window.addEventListener('resize',fitPhoto)
-function preview(i){
+let traceQueue=[],traceTimer,traceSending,traceFailed=false,activeTrace
+function sendTraces(){
+ clearTimeout(traceTimer)
+ if(traceSending)return traceSending.then(()=>traceQueue.length&&!traceFailed?sendTraces():undefined)
+ if(!traceQueue.length)return Promise.resolve()
+ const batch=traceQueue.splice(0,32)
+ traceSending=fetch('/diagnostics',{method:'POST',headers:{'Content-Type':'application/json','X-Album':'1'},
+  body:JSON.stringify(batch),keepalive:true,priority:'low',signal:AbortSignal.timeout(5000)})
+ .then(r=>{if(!r.ok)throw Error();traceFailed=false})
+ .catch(()=>{traceFailed=true;traceQueue=batch.concat(traceQueue).slice(-64)})
+ .finally(()=>{traceSending=null;if(traceQueue.length&&!traceFailed)traceTimer=setTimeout(sendTraces,500)})
+ return traceSending
+}
+addEventListener('pagehide',sendTraces)
+function traceStart(delta=0,event){
+ const start=performance.now(),input=event?Math.max(0,Math.round(start-event.timeStamp)):0
+ const row={at:Date.now(),delta,input,page:page+1,source:'none',phase:'start',
+  cpu:Math.round(budget.cpu??-1),free:Math.round(budget.available??-1),busy:+!!busy,
+  used:Math.round(used/MiB),cap:Math.round(rawCap()/MiB),pending:inFlight.size}
+ let tick=start,done=false
+ function phase(name){
+  const now=performance.now()
+  if(row.phase!=='start')row[row.phase]=Math.round(now-tick)
+  tick=now;row.phase=name
+ }
+ function finish(result){
+  if(done)return
+  if(row.phase!=='start')row[row.phase]=Math.round(performance.now()-tick)
+  if(result!=='waiting'){done=true;clearTimeout(watch)}
+  traceQueue.push({...row,result,total:input+Math.round(performance.now()-start)})
+  if(traceQueue.length>64)traceQueue.shift()
+  if(traceQueue.length===1||traceFailed||traceQueue.length>=32||result==='waiting'){
+   clearTimeout(traceTimer);traceTimer=setTimeout(sendTraces,result==='waiting'||traceQueue.length>=32?0:1200)
+  }
+ }
+ const watch=setTimeout(()=>finish('waiting'),1500)
+ return {row,phase,finish}
+}
+async function traceView(){
+ const out=$('traceRows')
+ out.textContent='正在读取…'
+ try{
+  await sendTraces()
+  const res=await fetch('/diagnostics',{cache:'no-store'})
+  if(!res.ok)throw Error()
+  const rows=(await res.text()).split('\n').filter(Boolean).flatMap(line=>{try{return [JSON.parse(line)]}catch{return []}}).reverse()
+  const labels={input:'输入排队',write:'等待标记',locate:'跨页定位',render:'列表渲染',read:'读取',decode:'解码',display:'等待绘制',
+   frame:'画面复用',cache:'原图缓存',prefetch:'等待预读',pending:'在途请求',fetch:'读取原图',direct:'浏览器直读',fallback:'回退直读',video:'视频切入',none:'导航',
+   waiting:'等待中',failed:'失败',cancel:'已切走',blocked:'翻页中',changed:'列表变化'}
+  out.replaceChildren()
+  const slow=rows.filter(r=>r.total>=250&&['ok','waiting','failed'].includes(r.result))
+  const note=document.createElement('p')
+  note.textContent=(traceFailed?'部分记录写入失败。':'')+'最近 '+rows.length+' 条 · 耗时 ≥ 250 ms 的记录 '+slow.length+' 条'
+  out.append(note)
+  for(const r of rows){
+   const line=document.createElement('div')
+   if(r.total>=250||r.result==='failed')line.className='traceSlow'
+   const stages=['input','write','locate','render','read','decode','display'].filter(k=>r[k]>0)
+   line.textContent=new Date(r.at).toLocaleTimeString('zh-CN',{hour12:false})+'  '+(r.delta<0?'←':r.delta?'→':'打开')+'  '+labels[r.source]+' · '+r.total+' ms '+(labels[r.result]||'')
+   const detail=document.createElement('small')
+   detail.textContent=stages.map(k=>(k==='decode'&&['direct','fallback'].includes(r.source)?'直读及解码':labels[k])+' '+r[k]).join(' · ')||'不足 1 ms'
+   line.append(detail);out.append(line)
+  }
+ }catch{out.textContent='日志暂时无法读取，请稍后重试。'}
+}
+
+function preview(i,trace=traceStart()){
+ activeTrace?.finish('cancel')
+ activeTrace=trace
  if(!viewer.open){
   ++seq
   clearTimeout(timer)
@@ -475,11 +549,19 @@ function preview(i){
  cursor=i
  current=i;drag=null;photo=null
  const r=viewRows[i],video=/\.(mp4|mov|3gp|webm|mkv|avi|m4v|mpg|mts)$/i.test(r.rel)
- const elem=document.createElement(video?'video':'img')
+ const key=url(r)
+ const visible=stage.querySelector('img')
+ const previous=pool.get('previous-frame')?.value
+ const reuse=!video&&[visible,previous].find(img=>img?.frameKey===key&&img.complete&&img.naturalWidth)
+ const elem=reuse||document.createElement(video?'video':'img')
+ Object.assign(trace.row,{id:r.id,bytes:r.size,page:page+1,source:video?'video':reuse?'frame':'direct'})
+ trace.phase('display')
  const ticket=++frameTicket
  const live=()=>viewer.open&&ticket===frameTicket
  const controls=viewer.querySelector('.viewerBottom')
  function ready(){
+  trace.phase('display')
+  requestAnimationFrame(()=>requestAnimationFrame(()=>trace.finish(live()?'ok':'cancel')))
   controls.inert=false
   stage.removeAttribute('aria-busy')
   $('zoomGroup').hidden=video
@@ -490,35 +572,57 @@ function preview(i){
  }
  function failed(){
   if(!live())return
+  trace.finish('failed')
   photo=null;ready();$('zoomGroup').hidden=true
   stage.textContent='浏览器无法预览，请从电脑打开原片'
  }
  $('back').disabled=page===0&&i===0;$('forward').disabled=page*pageSize+i+1>=data.count
+ function present(){
+  if(!live())return
+  // One recently displayed frame shares the LRU budget with compressed assets.
+  if(elem!==visible){
+   discard('previous-frame')
+   const bytes=visible&&visible.naturalWidth*visible.naturalHeight*4+visible.fileBytes
+   if(prefs.adaptive&&bytes>0&&bytes<=Math.min(96*MiB,rawCap()*.4))
+    keep('previous-frame',visible,bytes)
+  }
+  cached(key)
+  photo=elem;fitPhoto()
+  if(elem!==visible)stage.replaceChildren(elem)
+  ready()
+ }
  if(video){
   elem.controls=true;elem.onerror=failed
   stage.replaceChildren(elem);elem.src=url(r);ready()
  }else{
   stage.querySelector('video')?.pause()
+  elem.frameKey=key;elem.fileBytes=Number(r.size)||0
   controls.inert=true;stage.setAttribute('aria-busy','true')
   elem.draggable=false;elem.decoding='async';elem.fetchPriority='high'
   async function show(){
-   const key=url(r)
    let asset=cached(key)
-   if(!asset&&prefs.adaptive&&r.size>0&&r.size<=32*MiB)asset=await requestAsset(key,r.size,true)
+   if(!asset&&prefs.adaptive&&r.size>0&&r.size<=32*MiB){
+    const job=inFlight.get(key)
+    trace.row.source=job?(job.demand?'pending':'prefetch'):'fetch'
+    trace.phase('read')
+    asset=await requestAsset(key,r.size,true)
+   }else if(asset)trace.row.source='cache'
    if(!live())return
-   elem.src=asset&&pool.get(key)===asset?objectSrc(asset):key
+   trace.phase('decode')
+   if(asset&&pool.get(key)===asset)elem.src=objectSrc(asset)
+   else{trace.row.source='direct';elem.src=key}
    try{await elem.decode()}
    catch(err){
     if(!live())return
     if(!elem.src.startsWith('blob:'))throw err
-    elem.src=key;await elem.decode()
+    trace.row.source='fallback';elem.src=key;await elem.decode()
    }
    if(!live())return
    // Keep the old frame painted until the next one has its final fit transform.
-   photo=elem;fitPhoto()
-   stage.replaceChildren(elem);ready()
+   present()
   }
-  show().catch(failed)
+  if(reuse)present()
+  else show().catch(failed)
  }
  warmPhotos(i)
 }
@@ -547,7 +651,8 @@ const prefGroups=[
   ['adaptive','智能预读原图',true,'']]],
  ['USB 导入','M12 3v16m-3-13 3-3 3 3M6 10v4l6 3 6-3v-4M4 8h4v2H4zm12 0h4v2h-4zM10 19h4v2h-4z','仅对下一次导入或补扫生效，不中断运行中的任务。',[
   ['listing','等待目录列表',6,4,12,1,' 分钟','手机需要先统计大目录，照片很多时建议保留 6 分钟或更长。'],
-  ['transfer','传输停滞等待',90,60,240,15,' 秒','仅在连续没有进展时计时，大视频正常传输不会中断。']]]
+  ['transfer','传输停滞等待',90,60,240,15,' 秒','仅在连续没有进展时计时，大视频正常传输不会中断。']]],
+ ['性能日志','M4 4h16v16H4z M7 13h3l2-5 2 8 2-3h2','自动记录大图切换耗时，单位为毫秒。仅保存在本机，最多 4 份，每份 8 MiB，合计最多 32 MiB，写满后覆盖最早记录。',[]]
 ]
 const prefFields=prefGroups.flatMap(g=>g[3])
 function normalizePrefs(input){
@@ -583,6 +688,7 @@ function initSettings(){
    content.children[i].hidden=i!==index
   }
   content.scrollTop=0
+  if(index===4)traceView()
  }
  function syncPreview(){
   applyDisplay(draft)
@@ -635,6 +741,10 @@ function initSettings(){
     syncPreview()
    }
    panel.append(row)
+  }
+  if(i===4){
+   panel.insertAdjacentHTML('beforeend','<p><button id="traceRefresh">刷新记录</button>　<a href="/diagnostics?export=1" download>导出全部日志</a></p><div id="traceRows"></div>')
+   $('traceRefresh').onclick=traceView
   }
   if(i===2)panel.insertAdjacentHTML('beforeend','<div class="prefNote" id="prefResource"></div>')
   if(i===3)panel.insertAdjacentHTML('beforeend','<div class="prefNote">超时的目录会列入待补扫清单，已入库的文件会保留。</div>')
@@ -723,8 +833,11 @@ function clearPages(){
  ++generation;++nearToken;pendingPages.clear();clearTimeout(nearTimer)
  for(const key of pool.keys())if(key.startsWith('/photos?'))discard(key)
 }
+function pageKey(index,scope=pageScope()){
+ return '/photos?'+new URLSearchParams({...scope,perPage:pageSize,page:index})
+}
 async function getPage(index,fresh=false,speculative=false){
- const scope=pageScope(),key='/photos?'+new URLSearchParams({...scope,perPage:pageSize,page:index})
+ const scope=pageScope(),key=pageKey(index,scope)
  const hit=cached(key,!speculative)
  if(!busy&&!fresh&&hit&&performance.now()-hit.time<20000)return structuredClone(hit.value)
  const stamp=generation
@@ -885,7 +998,7 @@ function warmPhotos(i){
  photoTimer=setTimeout(pump,plan.delay)
 }
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden)stopWarming()
+ if(document.hidden){discard('previous-frame');stopWarming()}
  else if(viewer.open)warmPhotos(current)
  else if(data)warmPages()
 })
@@ -922,6 +1035,19 @@ for(const form of document.querySelectorAll('.pager')){
 }
 // Find the exact original even if imports changed its page or a filter shrank.
 async function locate(anchor,guess,delta){
+ // Reuse only the exact pair validated on the preceding crossing.
+ const target=guess+Math.sign(delta)
+ if(viewer.open&&!busy&&Math.abs(delta)===1){
+  const from=pool.get(pageKey(guess)),to=pool.get(pageKey(target))
+  if(from?.edge&&from.edge===to?.edge&&performance.now()-Math.min(from.time,to.time)<20000){
+   const i=delta>0?from.value.items.length-1:0
+   const j=delta>0?0:to.value.items.length-1
+   if(from.value.count===data.count&&samePhoto(from.value.items[i],anchor)&&to.value.items[j]){
+    cached(pageKey(guess));cached(pageKey(target))
+    return {result:structuredClone(to.value),index:j}
+   }
+  }
+ }
  for(let attempt=0;attempt<4;attempt++){
   const first=await getPage(guess)
   const pages=Math.ceil(first.count/pageSize)
@@ -935,10 +1061,19 @@ async function locate(anchor,guess,delta){
     const next=result.page*pageSize+position+delta
     if(next<0||next>=result.count)return null
     if(Math.floor(next/pageSize)===result.page)return {result,index:next%pageSize}
+    const stamp=generation
     const adjacent=await getPage(Math.floor(next/pageSize))
+    const neighbor=pool.get(pageKey(adjacent.page))
     const check=await getPage(result.page,true)
     if(check.count===adjacent.count && samePhoto(check.items[position],anchor)
        && adjacent.items[next%pageSize] && !samePhoto(adjacent.items[next%pageSize],anchor)){
+     const origin=pool.get(pageKey(result.page))
+     if(!busy&&generation===stamp&&origin&&neighbor&&neighbor===pool.get(pageKey(adjacent.page))
+        &&Math.abs(delta)===1&&adjacent.page===result.page+delta
+        &&samePhoto(origin.value.items[position],anchor)
+        &&samePhoto(neighbor.value.items[next%pageSize],adjacent.items[next%pageSize])){
+      origin.edge=neighbor.edge=Symbol()
+     }
      return {result:adjacent,index:next%pageSize}
     }
     break
@@ -951,8 +1086,10 @@ async function locate(anchor,guess,delta){
 viewer.onclose=async()=>{
  const anchor=viewRows[current]
  ++seq
+ activeTrace?.finish('cancel');activeTrace=null
  ++frameTicket;++warmToken;clearTimeout(photoTimer);lastIndex=-1
  stage.removeAttribute('aria-busy');viewer.querySelector('.viewerBottom').inert=false
+ discard('previous-frame')
  photo=null;drag=null;viewRows=[];stage.replaceChildren()
  await writing
  if(viewer.open)return
@@ -960,27 +1097,37 @@ viewer.onclose=async()=>{
   dirty=false
   if(['marked','maybe','legacy'].includes(view))await load()
  }
+ // Hidden grid thumbnails must not compete with foreground page queries.
+ for(const [index,tile] of [...$('grid').children].entries()){
+  const img=tile.querySelector('img'),row=data.items[index]
+  if(img&&!img.hasAttribute('src')&&row&&+tile.dataset.id===row.id)showThumb(img,row)
+ }
  const i=data.items.findIndex(r=>samePhoto(r,anchor))
  if(i>=0)cursor=i
  focusTile()
 }
-async function move(delta){
- if(moving||!data?.items.length)return
+async function move(delta,event){
+ if(!data?.items.length)return
+ if(moving){if(viewer.open)traceStart(delta,event).finish('blocked');return}
  const opened=viewer.open
  const rows=opened?viewRows:data.items
  const index=opened?current:cursor
  const next=index+delta
  if(next>=0 && next<rows.length){
+  const trace=opened?traceStart(delta,event):null
   cursor=next
-  if(opened)preview(cursor);else focusTile()
+  if(opened)preview(cursor,trace);else focusTile()
   return
  }
  if(page*pageSize+next<0||page*pageSize+next>=data.count)return
+ const trace=opened?traceStart(delta,event):null
  const anchor=rows[index]
  const ticket=++seq
  moving=true
  try{
+  trace?.phase('write')
   await writing
+  trace?.phase('locate')
   // If the current photo has left a marked view, use the nearest
   // surviving neighbour on this page as the boundary instead.
   const valid=r=>!['marked','maybe','legacy'].includes(view)||
@@ -995,17 +1142,19 @@ async function move(delta){
    const result=await getPage(delta>0?page:page-1)
    if(result.items.length && (delta<0||result.page===page))found={result,index:delta>0?0:result.items.length-1}
   }
-  if(ticket!==seq||opened!==viewer.open)return
+  if(ticket!==seq||opened!==viewer.open){trace?.finish('cancel');return}
   if(!found){
+   trace?.finish('changed')
    $('position').textContent='列表已变化，已停在当前照片'
    return
   }
+  trace?.phase('render')
   render(found.result)
   cursor=found.index
-  if(opened)preview(cursor);else focusTile()
- }finally{moving=false}
+  if(opened)preview(cursor,trace);else focusTile()
+ }catch(err){trace?.finish('failed');throw err}finally{moving=false}
 }
-$('back').onclick=()=>move(-1);$('forward').onclick=()=>move(1)
+$('back').onclick=e=>move(-1,e);$('forward').onclick=e=>move(1,e)
 $('pick').onclick=()=>toggle(viewRows[current])
 function tagTile(b,r){
  let badge=b.querySelector('.heartBadge')
@@ -1063,7 +1212,7 @@ document.addEventListener('keydown',e=>{
  const key=e.key.toLowerCase()
  const columns=getComputedStyle($('grid')).gridTemplateColumns.split(' ').length
  const delta={a:-1,d:1,w:-columns,s:columns,arrowleft:-1,arrowright:1,arrowup:-columns,arrowdown:columns}[key]
- if(delta){e.preventDefault();move(delta);return}
+ if(delta){e.preventDefault();move(delta,e);return}
  if(viewer.open&&stage.hasAttribute('aria-busy')){e.preventDefault();return}
  if(key==='3'){e.preventDefault();if(!e.repeat)collect([viewer.open?viewRows[current]:data.items[cursor]]);return}
  if(['1','2',' '].includes(key)){
@@ -1112,7 +1261,8 @@ function render(d){
  d.items.forEach((r,i)=>{
    const b=document.createElement('button');b.className='tile';b.dataset.id=r.id;b.title=r.rel
    b.innerHTML='<img loading="lazy"><em></em><i></i><span></span>'
-   const img=b.firstChild;img.alt=r.rel.split('/').pop();showThumb(img,r)
+   const img=b.firstChild;img.alt=r.rel.split('/').pop()
+   if(!viewer.open)showThumb(img,r)
    tagTile(b,r)
    b.onfocus=()=>{if(!viewer.open)cursor=i}
    b.querySelector('span').textContent=r.day+'　'+size(r.size)
