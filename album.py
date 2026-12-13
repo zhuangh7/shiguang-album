@@ -638,9 +638,39 @@ def home():
     res.headers['X-Frame-Options']='DENY'
     return res
 
+# Sample system load off the request threads.
+resources={'level':0}
+def sample_resources():
+    global resources
+    try:
+        import psutil
+        cores=psutil.cpu_count(logical=False) or max(1,(os.cpu_count() or 2)//2)
+        psutil.cpu_percent()
+        previous=psutil.disk_io_counters()
+        stamp=time.monotonic()
+        while True:
+            time.sleep(2)
+            ram=psutil.virtual_memory()
+            available=ram.available//1048576
+            cpu=psutil.cpu_percent()
+            disk=psutil.disk_io_counters()
+            now=time.monotonic()
+            rate=0
+            if disk and previous:
+                rate=(disk.read_bytes+disk.write_bytes-previous.read_bytes-previous.write_bytes)/1048576/max(.1,now-stamp)
+            stamp,previous=now,disk
+            level=3 if cores>=6 and available>=8192 else 2 if cores>=4 and available>=4096 else 1
+            if cpu>=65 or rate>=55 or ram.percent>=78: level=min(1,level)
+            elif cpu>=45 or rate>=30: level=min(2,level)
+            if cpu>=82 or available<2048 or ram.percent>=88 or rate>=100: level=0
+            resources=dict(level=level,available=available,cores=cores,cpu=cpu)
+    except Exception:
+        resources={'level':0}
+
 @app.get('/state')
 def status():
-    with lock: return jsonify(**state,bound=(ROOT/'备份盘.txt').exists())
+    version=catalog_version()
+    with lock: return jsonify(**state,resources=resources,version=version,bound=(ROOT/'备份盘.txt').exists())
 
 def report(message):
     with lock: state.update(message=message)
@@ -717,6 +747,73 @@ def albums():
     return jsonify(sorted(groups.values(),key=lambda g:(-g['count'],g['path'])))
 
 
+# A single read connection gives PRAGMA data_version a stable reference.
+# Cache only sorted rowids and totals. Mutation and deletion review use fresh SQL.
+catalog_lock=threading.RLock()
+catalog_reader=None
+catalog_epoch=None
+catalog_pages=collections.OrderedDict()
+
+def open_reader():
+    db=sqlite3.connect((ROOT/'目录.sqlite').as_uri()+'?mode=ro',uri=True,
+                       timeout=8,check_same_thread=False)
+    db.row_factory=sqlite3.Row
+    return db
+
+def catalog_version():
+    global catalog_epoch
+    with catalog_lock:
+        if catalog_reader is None: return None
+        version=catalog_reader.execute('pragma data_version').fetchone()[0]
+        if catalog_epoch!=version:
+            catalog_pages.clear()
+            catalog_epoch=version
+        return version
+
+def page_result(db,args,zone,values,query,params,order,version):
+    key=(query,params,order)
+    cached=catalog_pages.pop(key,None) if version is not None else None
+    if cached is None:
+        stats=db.execute("select count(*),sum(size),sum(present),sum(mark='delete'),sum(mark='maybe'),sum(mark='仅电脑'),sum(digest in (select digest from favorites)),sum(digest in (select digest from favorites where status='queued')) from media where "+zone,values).fetchone()
+        ids=[r[0] for r in db.execute('select rowid'+query+' order by '+order+',rel desc,rowid',params)]
+        cached=([v or 0 for v in stats],ids)
+    stats,ids=cached
+    if version is not None and len(ids)<=150000:
+        catalog_pages[key]=cached
+        while len(catalog_pages)>8: catalog_pages.popitem(last=False)
+    limit=args.get('perPage',60,type=int)
+    if limit not in range(30,121,15): abort(400)
+    page=max(0,min(args.get('page',0,type=int),(len(ids)-1)//limit))
+    keys=ids[page*limit:(page+1)*limit]
+    rows={}
+    if keys:
+        marks=','.join('?' for _ in keys)
+        rows={r['id']:dict(r) for r in db.execute('select rowid as id,rel,day,size,present,mark,digest,(select status from favorites f where f.digest=media.digest) favorite from media where rowid in ('+marks+')',keys)}
+    return jsonify(kind=args.get('kind','all'),items=[rows[i] for i in keys],count=len(ids),
+                   page=page,stats=stats,version=version)
+
+# Small JPEG LRU above the disk thumbnail cache, bounded by total bytes.
+thumb_lock=threading.Lock()
+thumb_data=collections.OrderedDict()
+thumb_bytes=0
+
+def thumb_response(digest,blob=None):
+    global thumb_bytes
+    with thumb_lock:
+        cached=thumb_data.pop(digest,None)
+        if cached is None:
+            if blob is None: return None
+            cached=blob
+            thumb_bytes+=len(cached)
+        thumb_data[digest]=cached
+        while thumb_bytes>32*1024*1024:
+            thumb_bytes-=len(thumb_data.popitem(last=False)[1])
+    res=make_response(cached)
+    res.mimetype='image/jpeg'
+    res.set_etag('thumb-'+digest)
+    res.headers['Cache-Control']='private, max-age=3600'
+    return res.make_conditional(request)
+
 @app.get('/photos')
 def photos():
     return listing(request.args)
@@ -736,22 +833,26 @@ def listing(args,db=None):
     query=' from media where '+zone+' and '+where+' and (instr(lower(rel),lower(?)) or instr(day,?))'
     if db is not None:
         return db.execute('select rowid as id,*'+query+' order by rowid',params).fetchall()
-    with closing(database()) as db:
-        stats=db.execute("select count(*),sum(size),sum(present),sum(mark='delete'),sum(mark='maybe'),sum(mark='仅电脑'),sum(digest in (select digest from favorites)),sum(digest in (select digest from favorites where status='queued')) from media where "+zone,values).fetchone()
-        count=db.execute('select count(*)'+query,params).fetchone()[0]
-        page=max(0,min(args.get('page',0,type=int),(count-1)//60))
-        rows=db.execute('select rowid as id,rel,day,size,present,mark,digest,(select status from favorites f where f.digest=media.digest) favorite'+query+' order by '+order+',rel desc,rowid limit 60 offset ?',params+(page*60,))
-        return jsonify(kind=args.get('kind','all'),items=[dict(r) for r in rows],count=count,page=page,stats=[v or 0 for v in stats])
+    if catalog_reader is None:
+        with closing(database()) as db:
+            return page_result(db,args,zone,values,query,params,order,None)
+    with catalog_lock, catalog_reader as db:
+        db.execute('begin')
+        return page_result(db,args,zone,values,query,params,order,catalog_version())
 
 @app.get('/file/<int:key>/<digest>')
 def media(key,digest):
-    with closing(database()) as db:
+    with closing(open_reader()) as db:
         row=db.execute('select * from media where rowid=? and digest=?',(key,digest)).fetchone()
     if not row: abort(404)
     path=original(row)
     if not path.is_file(): abort(404)
     if 'thumb' not in request.args:
-        return send_file(path,conditional=True)
+        res=send_file(path,conditional=True)
+        res.headers['Cache-Control']='private, max-age=300'
+        return res
+    fast=thumb_response(digest)
+    if fast is not None: return fast
     cache=ROOT/'预览'/(row['digest']+'.jpg')
     with thumbnails:
         if not cache.exists():
@@ -774,7 +875,8 @@ def media(key,digest):
                     image.save(f,'JPEG',quality=84)
                 os.replace(f.name,cache)
             except Exception: abort(415)
-    return send_file(cache,max_age=3600)
+    try: return thumb_response(digest,cache.read_bytes())
+    except FileNotFoundError: abort(404)
 
 def selection(db,data):
     if data.get('scope')=='filter':
@@ -803,14 +905,17 @@ def action_api(action):
         allow_favorite=action=='favorite' and state['task']=='import'
         if state['busy'] and not (allow_mark or allow_favorite):
             return jsonify(error='请等待当前任务完成'),409
-        if action=='import':
-            start(guarded_import,True)
-        elif action=='camera':
-            start(lambda db:guarded_import(db,['DCIM/Camera']),True)
-        elif action=='rescan':
-            path=data.get('path')
-            if not isinstance(path,str) or path not in pending(): abort(400)
-            start(lambda db:guarded_import(db,[path]),True)
+        if action in ('import','camera','rescan'):
+            listing_wait=data.get('listSeconds',360)
+            idle_wait=data.get('idleSeconds',90)
+            if type(listing_wait)!=int or listing_wait not in range(240,721,60): abort(400)
+            if type(idle_wait)!=int or idle_wait not in range(60,241,15): abort(400)
+            only=['DCIM/Camera'] if action=='camera' else None
+            if action=='rescan':
+                path=data.get('path')
+                if not isinstance(path,str) or path not in pending(): abort(400)
+                only=[path]
+            start(lambda db:guarded_import(db,only,timeout=idle_wait,list_timeout=listing_wait),True)
         elif action=='favorite':
             if data.get('scope')!='selected': abort(400)
             with db:
@@ -926,6 +1031,8 @@ if __name__=='__main__':
     with closing(database()) as db,db:
         db.execute("update media set mark='' where mark not in ('','仅电脑','delete','maybe')")
     state.update(skipped=pending())
+    catalog_reader=open_reader()
+    threading.Thread(target=sample_resources,daemon=True).start()
     logging.getLogger('werkzeug').setLevel(logging.ERROR)
     server=make_server('127.0.0.1',PORT,app,threaded=True)
     threading.Thread(target=monitor,daemon=True).start()
