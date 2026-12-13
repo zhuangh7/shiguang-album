@@ -552,7 +552,8 @@ function preview(i,trace=traceStart()){
  const key=url(r)
  const visible=stage.querySelector('img')
  const previous=pool.get('previous-frame')?.value
- const reuse=!video&&[visible,previous].find(img=>img?.frameKey===key&&img.complete&&img.naturalWidth)
+ const ahead=pool.get('ahead-frame')?.value
+ const reuse=!video&&[visible,previous,ahead].find(img=>img?.frameKey===key&&img.complete&&img.naturalWidth)
  const elem=reuse||document.createElement(video?'video':'img')
  Object.assign(trace.row,{id:r.id,bytes:r.size,page:page+1,source:video?'video':reuse?'frame':'direct'})
  trace.phase('display')
@@ -579,17 +580,19 @@ function preview(i,trace=traceStart()){
  $('back').disabled=page===0&&i===0;$('forward').disabled=page*pageSize+i+1>=data.count
  function present(){
   if(!live())return
-  // One recently displayed frame shares the LRU budget with compressed assets.
+  // Charge decoded pixels and the retained file to the same LRU as raw assets.
+  if(elem===ahead)discard('ahead-frame')
   if(elem!==visible){
    discard('previous-frame')
    const bytes=visible&&visible.naturalWidth*visible.naturalHeight*4+visible.fileBytes
-   if(prefs.adaptive&&bytes>0&&bytes<=Math.min(96*MiB,rawCap()*.4))
+   if(prefs.adaptive&&bytes>0&&bytes<=frameCap())
     keep('previous-frame',visible,bytes)
   }
   cached(key)
   photo=elem;fitPhoto()
   if(elem!==visible)stage.replaceChildren(elem)
   ready()
+  scheduleDecode(ticket,i)
  }
  if(video){
   elem.controls=true;elem.onerror=failed
@@ -675,7 +678,7 @@ applyDisplay(prefs)
 function resourceLine(){
  if(!$('prefResource')||!$('prefs').open)return
  const label=['已暂停','低负载模式','均衡模式','高性能模式'][budget.level]||'已暂停'
- $('prefResource').textContent='缓存已用 '+(used/MiB).toFixed(1)+' MB　·　当前生效上限 '+Math.floor(rawCap()/MiB)+' MB'
+ $('prefResource').textContent='缓存已用 '+(used/MiB).toFixed(1)+' MB　·　当前生效上限 '+Math.floor(rawCap()/MiB)+' MB　·　单张画面 '+(prefs.adaptive?Math.floor(frameCap()/MiB):0)+' MB'
  $('prefResource').append(document.createElement('br'),budget.available?'可用内存 '+(budget.available/1024).toFixed(1)+' GB　·　CPU '+budget.cpu+'%　·　'+(busy?'任务期间暂停预读':label):'等待系统负载信息，暂不预读')
 }
 function initSettings(){
@@ -695,7 +698,7 @@ function initSettings(){
   const cfg=limits(draft.raw)
   const detail=key=>$('pref-'+key).closest('.prefItem').querySelector('small')
   detail('adjacent').textContent=draft.adjacent?'前后各最多 '+cfg.pages+' 页，每页优先加载 '+cfg.thumbs+' 张缩略图。':'仅在翻页时获取列表。'
-  detail('adaptive').textContent=draft.adaptive?'最多 '+cfg.photos+' 张，按浏览方向和速度安排，最多同时读取 2 张。':'关闭后台预读，已有缓存仍可复用。'
+  detail('adaptive').textContent=draft.adaptive?'最多 '+cfg.photos+' 张，最多同时读取 2 张。按当前可用内存，单张画面最多 '+Math.floor(frameCap(draft.raw)/MiB)+' MB（含原图和解码像素）。':'关闭后台预读，已有缓存仍可复用。'
   $('prefTip').textContent=JSON.stringify(draft)===JSON.stringify(prefs)?'仅保存在本浏览器':'有未保存的更改'
  }
  function fill(){
@@ -800,10 +803,11 @@ let budget={level:0},speed=0,lastFlip=0,lastIndex=-1,direction=0,runLength=0
 let warmToken=0,throttleUntil=0,requestAfter=0,nearToken=0,frameTicket=0
 const pool=new Map(),inFlight=new Map()
 let used=0,reserved=0
-function rawCap(){
+function frameCap(mb=prefs.raw){return Math.floor(rawCap(mb)*.45)}
+function rawCap(mb=prefs.raw){
  const free=budget.available
  const safe=Number.isFinite(free)?Math.max(0,Math.floor((free-2048)*.12)):32
- return Math.min(prefs.raw,safe)*MiB
+ return Math.min(mb,safe)*MiB
 }
 function discard(key){
  const entry=pool.get(key)
@@ -812,6 +816,10 @@ function discard(key){
  if(entry.src)URL.revokeObjectURL(entry.src)
 }
 function trimPool(){
+ for(const k of ['previous-frame','ahead-frame']){
+  if(pool.get(k)?.bytes>frameCap()||!prefs.adaptive)discard(k)
+ }
+ if((pool.get('previous-frame')?.bytes||0)+(pool.get('ahead-frame')?.bytes||0)>rawCap()*.75)discard('ahead-frame')
  while(used>rawCap()&&pool.size)discard(pool.keys().next().value)
 }
 function keep(key,value,bytes){
@@ -957,6 +965,36 @@ function warmPages(){
   }
  },350)
 }
+let decodeTimer,decodingNext=false
+function scheduleDecode(ticket,i){
+ clearTimeout(decodeTimer)
+ const step=direction||1
+ const row=viewRows[i+step]
+ if(!row||!prefs.adaptive||!/[.](jpe?g|webp|png|avif)$/i.test(row.rel))return
+ const valid=()=>ticket===frameTicket&&viewer.open&&prefs.adaptive&&allowed()&&budget.level===3
+ if(!valid())return
+ decodeTimer=setTimeout(async()=>{
+  if(!valid()||decodingNext||drag)return
+  const key=url(row),asset=pool.get(key)
+  if(!asset||pool.get('previous-frame')?.value.frameKey===key||pool.get('ahead-frame')?.value.frameKey===key)return
+  const img=new Image()
+  img.decoding='async';img.fetchPriority='low';img.frameKey=key;img.fileBytes=asset.bytes
+  decodingNext=true
+  try{
+   // Read dimensions from the cached blob before admitting a speculative decode.
+   const loaded=new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject})
+   img.src=objectSrc(asset)
+   await loaded
+   img.onload=img.onerror=null
+   const bytes=img.naturalWidth*img.naturalHeight*4+asset.bytes
+   const fits=()=>bytes<=frameCap()&&
+    bytes+(pool.get('previous-frame')?.bytes||0)<=rawCap()*.75
+   if(!valid()||!fits()||pool.get(key)!==asset)return
+   await img.decode()
+   if(valid()&&fits()&&pool.get(key)===asset)keep('ahead-frame',img,bytes)
+  }catch{}finally{decodingNext=false}
+ },speed>2.5?75:120)
+}
 function warmPhotos(i){
  const now=performance.now(),idx=page*pageSize+i,diff=idx-lastIndex
  if(lastIndex>=0&&Math.abs(diff)===1&&now-lastFlip<3500){
@@ -986,7 +1024,8 @@ function warmPhotos(i){
     if(!r||!r.size||r.size>32*MiB||!/\.(jpe?g|webp|png|avif)$/i.test(r.rel))continue
     ++considered
     planned+=r.size
-    if(planned>rawCap()*.65)return
+    const frames=(pool.get('previous-frame')?.bytes||0)+(pool.get('ahead-frame')?.bytes||0)
+    if(planned>(rawCap()-frames)*.65)return
     if(pool.has(url(r))||inFlight.has(url(r)))continue
     requestAfter=performance.now()+Math.max(50,1000*r.size/plan.rate)
     requestAsset(url(r),r.size)
@@ -998,7 +1037,7 @@ function warmPhotos(i){
  photoTimer=setTimeout(pump,plan.delay)
 }
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden){discard('previous-frame');stopWarming()}
+ if(document.hidden){discard('previous-frame');discard('ahead-frame');stopWarming()}
  else if(viewer.open)warmPhotos(current)
  else if(data)warmPages()
 })
@@ -1089,7 +1128,7 @@ viewer.onclose=async()=>{
  activeTrace?.finish('cancel');activeTrace=null
  ++frameTicket;++warmToken;clearTimeout(photoTimer);lastIndex=-1
  stage.removeAttribute('aria-busy');viewer.querySelector('.viewerBottom').inert=false
- discard('previous-frame')
+ discard('previous-frame');discard('ahead-frame')
  photo=null;drag=null;viewRows=[];stage.replaceChildren()
  await writing
  if(viewer.open)return
