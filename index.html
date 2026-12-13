@@ -182,6 +182,14 @@ nav>.flex{flex-wrap:wrap}
  .prefFoot,.prefHeader{padding:10px 13px;gap:4px}
  #prefs .prefFoot button{padding:11px 10px}
 }
+.logTicks{display:grid;grid-template-columns:2fr 2fr 2fr 1fr 0;position:relative;margin:0 10px;height:19px;font-variant-numeric:tabular-nums}
+.logTicks span{transform:translateX(-50%);width:max-content;white-space:nowrap}
+.logTicks span:first-child{transform:translateX(-8px)}
+.logTicks span:last-child{transform:translateX(calc(-100% + 8px))}
+#prefPanel2 .prefItem{padding:14px 0}
+#prefPanel2 .prefItem small{display:block;margin-top:4px}
+#prefPanel2 .prefNote{font-variant-numeric:tabular-nums}
+@media(max-width:480px){.logTicks span:nth-child(4){visibility:hidden}}
 </style>
 <aside><div class="sideScroll"><div class="logo"><span class="iris"></span>拾光</div><div id="nav" style="display:contents"></div><button id="pickFolder"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18"/></svg>相册与文件夹<b id="folderTotal"></b></button><div id="quick"></div><div class="end"></div><small>存储位置</small><button id="open">电脑原片目录 ↗</button><button id="bind">绑定移动硬盘</button></div><button id="settingsBtn" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>设置</button></aside>
 <dialog id="prefs" aria-labelledby="prefTitle">
@@ -468,24 +476,51 @@ function preview(i){
  current=i;drag=null;photo=null
  const r=viewRows[i],video=/\.(mp4|mov|3gp|webm|mkv|avi|m4v|mpg|mts)$/i.test(r.rel)
  const elem=document.createElement(video?'video':'img')
- $('zoomGroup').hidden=video
- if(video){elem.controls=true}
- else{
-  photo=elem;elem.draggable=false;elem.onload=fitPhoto
-  $('percent').textContent='…'
+ const ticket=++frameTicket
+ const live=()=>viewer.open&&ticket===frameTicket
+ const controls=viewer.querySelector('.viewerBottom')
+ function ready(){
+  controls.inert=false
+  stage.removeAttribute('aria-busy')
+  $('zoomGroup').hidden=video
+  $('caption').textContent=r.rel.split('/').pop();$('caption').title=r.rel
+  $('detailsPhoto').textContent=r.day+'   ·   '+size(r.size)
+  $('position').textContent=(page*pageSize+i+1)+' / '+data.count
+  paint()
  }
- elem.onerror=()=>{
-  if(!stage.contains(elem))return
-  photo=null;$('zoomGroup').hidden=true;stage.textContent='浏览器无法预览，请从 电脑打开原片'
+ function failed(){
+  if(!live())return
+  photo=null;ready();$('zoomGroup').hidden=true
+  stage.textContent='浏览器无法预览，请从电脑打开原片'
  }
- stage.firstChild?.releaseWarm?.()
- stage.replaceChildren(elem);elem.src=video?url(r):useWarmPhoto(r,elem)
- warmPhotos(i)
- $('caption').textContent=r.rel.split('/').pop();$('caption').title=r.rel
- $('detailsPhoto').textContent=r.day+'   ·   '+size(r.size)
- $('position').textContent=(page*pageSize+i+1)+' / '+data.count
  $('back').disabled=page===0&&i===0;$('forward').disabled=page*pageSize+i+1>=data.count
- paint()
+ if(video){
+  elem.controls=true;elem.onerror=failed
+  stage.replaceChildren(elem);elem.src=url(r);ready()
+ }else{
+  stage.querySelector('video')?.pause()
+  controls.inert=true;stage.setAttribute('aria-busy','true')
+  elem.draggable=false;elem.decoding='async';elem.fetchPriority='high'
+  async function show(){
+   const key=url(r)
+   let asset=cached(key)
+   if(!asset&&prefs.adaptive&&r.size>0&&r.size<=32*MiB)asset=await requestAsset(key,r.size,true)
+   if(!live())return
+   elem.src=asset&&pool.get(key)===asset?objectSrc(asset):key
+   try{await elem.decode()}
+   catch(err){
+    if(!live())return
+    if(!elem.src.startsWith('blob:'))throw err
+    elem.src=key;await elem.decode()
+   }
+   if(!live())return
+   // Keep the old frame painted until the next one has its final fit transform.
+   photo=elem;fitPhoto()
+   stage.replaceChildren(elem);ready()
+  }
+  show().catch(failed)
+ }
+ warmPhotos(i)
 }
 $('closePhoto').onclick=()=>viewer.close()
 let cursor=0,moving=false,writing=Promise.resolve(),dirty=false
@@ -506,11 +541,10 @@ const prefGroups=[
   ['wheel','滚轮灵敏度',100,40,200,10,'%','数值越高，每次滚动放大的幅度越大。'],
   ['zoomTime','缩放过渡',230,0,450,10,' ms','设为 0 可关闭动画。系统减少动态效果时也会关闭。'],
   ['doubleZoom','双击放大倍率',2,1.5,4,.5,' 倍','相对适屏大小放大，至少显示原始尺寸。再次双击还原。']]],
- ['缓存与预读','M13 2 4 14h7l-1 8 10-13h-8z','以下是上限。电脑忙碌时会自动降速或暂停预读。',[
-  ['adjacent','提前加载相邻页',true,'空闲时缓存前后页列表和下一页首行缩略图。'],
-  ['adaptive','智能预读原图',true,'按翻片速度和方向调整，最多同时读取 2 张。'],
-  ['depth','最多预读',8,1,8,1,' 张',''],
-  ['raw','原图预读缓存',48,8,48,4,' MB','仅限制预读原片，不包含浏览器解码和缩略图。']]],
+ ['缓存与预读','M13 2 4 14h7l-1 8 10-13h-8z','相邻页、缩略图和原图共用缓存，优先保留最近查看的内容。',[
+  ['raw','缓存池上限',256,8,1024,1,' MB',''],
+  ['adjacent','提前加载相邻页',true,''],
+  ['adaptive','智能预读原图',true,'']]],
  ['USB 导入','M12 3v16m-3-13 3-3 3 3M6 10v4l6 3 6-3v-4M4 8h4v2H4zm12 0h4v2h-4zM10 19h4v2h-4z','仅对下一次导入或补扫生效，不中断运行中的任务。',[
   ['listing','等待目录列表',6,4,12,1,' 分钟','手机需要先统计大目录，照片很多时建议保留 6 分钟或更长。'],
   ['transfer','传输停滞等待',90,60,240,15,' 秒','仅在连续没有进展时计时，大视频正常传输不会中断。']]]
@@ -536,7 +570,8 @@ applyDisplay(prefs)
 function resourceLine(){
  if(!$('prefResource')||!$('prefs').open)return
  const label=['已暂停','低负载模式','均衡模式','高性能模式'][budget.level]||'已暂停'
- $('prefResource').textContent=budget.available?'当前可用内存 '+(budget.available/1024).toFixed(1)+' GB　·　CPU '+budget.cpu+'%　·　'+(busy?'任务期间暂停预读':label):'等待系统负载信息，暂不预读'
+ $('prefResource').textContent='缓存已用 '+(used/MiB).toFixed(1)+' MB　·　当前生效上限 '+Math.floor(rawCap()/MiB)+' MB'
+ $('prefResource').append(document.createElement('br'),budget.available?'可用内存 '+(budget.available/1024).toFixed(1)+' GB　·　CPU '+budget.cpu+'%　·　'+(busy?'任务期间暂停预读':label):'等待系统负载信息，暂不预读')
 }
 function initSettings(){
  const modal=$('prefs'),tabs=$('prefTabs'),content=$('prefContent')
@@ -551,14 +586,17 @@ function initSettings(){
  }
  function syncPreview(){
   applyDisplay(draft)
-  for(const key of ['raw','depth'])$('pref-'+key).disabled=!draft.adaptive
+  const cfg=limits(draft.raw)
+  const detail=key=>$('pref-'+key).closest('.prefItem').querySelector('small')
+  detail('adjacent').textContent=draft.adjacent?'前后各最多 '+cfg.pages+' 页，每页优先加载 '+cfg.thumbs+' 张缩略图。':'仅在翻页时获取列表。'
+  detail('adaptive').textContent=draft.adaptive?'最多 '+cfg.photos+' 张，按浏览方向和速度安排，最多同时读取 2 张。':'关闭后台预读，已有缓存仍可复用。'
   $('prefTip').textContent=JSON.stringify(draft)===JSON.stringify(prefs)?'仅保存在本浏览器':'有未保存的更改'
  }
  function fill(){
   for(const [key,,fallback] of prefFields){
    const el=$('pref-'+key)
    if(typeof fallback==='boolean')el.checked=draft[key]
-   else el.value=draft[key]
+   else el.value=key==='raw'?Math.log2(draft.raw/8)*100:draft[key]
    el.oninput()
   }
  }
@@ -582,13 +620,17 @@ function initSettings(){
    const row=document.createElement('div');row.className='prefItem'
    row.innerHTML='<div class="prefLine"><label for="'+id+'">'+label+'</label>'+(toggle?'<input id="'+id+'" type="checkbox" role="switch">':'<output for="'+id+'"></output>')+'</div>'+(toggle?'':'<input type="range" id="'+id+'" min="'+min+'" max="'+max+'" step="'+step+'">')+'<small>'+(toggle?min:hint)+'</small>'
    const el=row.querySelector('input')
+   if(key==='raw'){
+    el.min=0;el.max=700;el.step=1
+    row.querySelector('small').innerHTML='<span class="logTicks"><span>8 MB</span><span>32</span><span>128</span><span>512</span><span>1 GB</span></span>'
+   }
    el.oninput=()=>{
-    draft[key]=toggle?el.checked:el.valueAsNumber
+    draft[key]=toggle?el.checked:key==='raw'?Math.round(8*2**(el.valueAsNumber/100)):el.valueAsNumber
     if(!toggle){
-     const text=draft[key]+unit
+     const text=key==='raw'&&draft.raw===1024?'1 GB':draft[key]+unit
      row.querySelector('output').textContent=text
      el.setAttribute('aria-valuetext',text)
-     el.style.setProperty('--percent',100*(draft[key]-min)/(max-min)+'%')
+     el.style.setProperty('--percent',100*(el.valueAsNumber-el.min)/(el.max-el.min)+'%')
     }
     syncPreview()
    }
@@ -613,7 +655,7 @@ function initSettings(){
   catch{alert('浏览器无法保存设置，请检查本地存储权限。');return}
   prefs=next;pageSize=prefs.capacity;applyDisplay(prefs)
   if(!prefs.memory)sessionStorage.removeItem('sgBrowse')
-  clearPages();modal.close()
+  stopWarming();trimPool();clearPages();modal.close()
   if(resize){
    page=Math.floor(anchor/pageSize);cursor=anchor%pageSize
    await load();focusTile()
@@ -621,7 +663,7 @@ function initSettings(){
  }
 }
 
-const pageCache=new Map(),pendingPages=new Map()
+const pendingPages=new Map()
 let generation=0,lastCatalog,nearTimer,photoTimer
 const pageScope=()=>({...area(),view,q:$('search').value.trim(),sort:$('sort').value})
 function memoryKey(){return JSON.stringify(pageScope())}
@@ -643,130 +685,166 @@ function rememberPage(){
   sessionStorage.setItem('sgBrowse',key)
  }catch{}
 }
-function clearPages(){
- stopWarming(true);++generation;pageCache.clear();pendingPages.clear();clearTimeout(nearTimer)
+const MiB=1048576
+let budget={level:0},speed=0,lastFlip=0,lastIndex=-1,direction=0,runLength=0
+let warmToken=0,throttleUntil=0,requestAfter=0,nearToken=0,frameTicket=0
+const pool=new Map(),inFlight=new Map()
+let used=0,reserved=0
+function rawCap(){
+ const free=budget.available
+ const safe=Number.isFinite(free)?Math.max(0,Math.floor((free-2048)*.12)):32
+ return Math.min(prefs.raw,safe)*MiB
 }
-async function getPage(index,fresh=false){
+function discard(key){
+ const entry=pool.get(key)
+ if(!entry)return
+ pool.delete(key);used-=entry.bytes
+ if(entry.src)URL.revokeObjectURL(entry.src)
+}
+function trimPool(){
+ while(used>rawCap()&&pool.size)discard(pool.keys().next().value)
+}
+function keep(key,value,bytes){
+ if(bytes>rawCap())return
+ discard(key)
+ const entry={value,bytes,time:performance.now()}
+ pool.set(key,entry);used+=bytes;trimPool()
+ return entry
+}
+function cached(key,touch=true){
+ const item=pool.get(key)
+ if(item&&touch){pool.delete(key);pool.set(key,item)}
+ return item
+}
+function objectSrc(entry){
+ return entry.src??=URL.createObjectURL(entry.value)
+}
+function clearPages(){
+ ++generation;++nearToken;pendingPages.clear();clearTimeout(nearTimer)
+ for(const key of pool.keys())if(key.startsWith('/photos?'))discard(key)
+}
+async function getPage(index,fresh=false,speculative=false){
  const scope=pageScope(),key='/photos?'+new URLSearchParams({...scope,perPage:pageSize,page:index})
- const hit=pageCache.get(key)
- if(!busy&&!fresh&&hit&&performance.now()-hit.time<20000){
-  pageCache.delete(key);pageCache.set(key,hit)
-  return structuredClone(hit.result)
- }
+ const hit=cached(key,!speculative)
+ if(!busy&&!fresh&&hit&&performance.now()-hit.time<20000)return structuredClone(hit.value)
  const stamp=generation
  let pending=!busy&&!fresh&&pendingPages.get(key)
  if(!pending){
-  pending=api(key)
+  pending=api(key).then(result=>{
+   if((result.kind||'all')!==scope.kind)throw Error('筛选未生效，请刷新拾光')
+   if(!busy&&stamp===generation)keep(key,result,JSON.stringify(result).length*2+result.items.length*256+512)
+   return result
+  })
   pendingPages.set(key,pending)
  }
- try{
-  const result=await pending
-  if((result.kind||'all')!==scope.kind)throw Error('筛选未生效，请刷新拾光')
-  if(!busy&&stamp===generation){
-   pageCache.set(key,{time:performance.now(),result})
-   while(pageCache.size>6)pageCache.delete(pageCache.keys().next().value)
-  }
-  return structuredClone(result)
- }finally{if(pendingPages.get(key)===pending)pendingPages.delete(key)}
+ try{return structuredClone(await pending)}
+ finally{if(pendingPages.get(key)===pending)pendingPages.delete(key)}
 }
-function warmImage(src){
- const img=new Image()
- img.fetchPriority='low';img.decoding='async';img.src=src
-}
-function warmPages(){
- clearTimeout(nearTimer)
- if(!prefs.adjacent||!allowed()||budget.level<2)return
- const key=memoryKey(),pos=page,stamp=generation
- nearTimer=setTimeout(async()=>{
-  for(const n of [pos+1,pos-1]){
-   if(key!==memoryKey()||page!==pos||stamp!==generation||!allowed())return
-   if(n<0||n*pageSize>=data.count)continue
-   try{
-    const d=await getPage(n)
-    if(stamp!==generation||page!==pos||key!==memoryKey())return
-    if(n>pos&&!viewer.open&&allowed())for(const item of d.items.slice(0,budget.level===3?5:2))warmImage(url(item)+'?thumb')
-   }catch{}
-  }
- },420)
-}
-const MiB=1048576
-let budget={level:0},speed=0,lastFlip=0,lastIndex=-1,direction=0,runLength=0
-let warmToken=0,throttleUntil=0,requestAfter=0,idleTimer
-const rawPhotos=new Map(),inFlight=new Map()
-let rawBytes=0,reserved=0
-function trimPhotos(cap){
- while(rawBytes>cap&&rawPhotos.size){
-  const [key,blob]=rawPhotos.entries().next().value
-  rawPhotos.delete(key);rawBytes-=blob.size
- }
-}
-function stopWarming(clear=false){
- ++warmToken;clearTimeout(photoTimer);clearTimeout(idleTimer)
- for(const req of inFlight.values())req.abort()
- if(clear)trimPhotos(0)
+function stopWarming(){
+ ++warmToken;++nearToken;clearTimeout(photoTimer);clearTimeout(nearTimer)
+ for(const job of inFlight.values())if(!job.demand)job.ctrl.abort()
 }
 function setBudget(info){
  const old=budget.level
  budget=info||{level:0}
- resourceLine()
- if(!budget.level||busy||document.hidden||navigator.connection?.saveData){
-  stopWarming(true);clearTimeout(nearTimer);return
- }
- if(old>budget.level)stopWarming()
- trimPhotos(rawCap())
-}
-function rawCap(){
- return Math.min(prefs.raw,[0,8,24,48][budget.level],Math.floor((budget.available||0)*.003))*MiB
+ trimPool();resourceLine()
+ if(!budget.level||busy||document.hidden||navigator.connection?.saveData){stopWarming();return}
+ if(old<2&&budget.level>=2&&data?.items?.length&&!viewer.open)warmPages()
 }
 function allowed(){
  return budget.level>0&&!busy&&!document.hidden&&!navigator.connection?.saveData&&performance.now()>=throttleUntil
 }
+function limits(mb){
+ return {pages:Math.min(8,Math.max(1,Math.ceil(Math.sqrt(mb/16)))),
+         photos:Math.min(128,Math.max(1,Math.floor(mb/6))),
+         thumbs:Math.min(12,Math.max(2,Math.round(Math.sqrt(mb)/2)))}
+}
 function prefetchPlan(){
  const tier=allowed()?budget.level:0
+ const cfg=limits(rawCap()/MiB)
  const fast=speed>2.5,steady=runLength>=2
- const max=Math.min(prefs.depth,[0,1,4,8][tier])
- const depth=Math.min(max,steady?Math.ceil(1+speed*1.55):2)
- const offsets=[]
- if(!steady&&depth>1)offsets.push(direction||1,-(direction||1))
- else for(let n=1;n<=depth;n++)offsets.push((direction||1)*n)
- return {offsets,parallel:tier===3&&fast&&steady?2:1,
-         rate:Math.min([0,2,7,12][tier],Math.max(2,Math.ceil(speed*3.5)))*MiB,
-         delay:tier===1?320:fast?55:steady?110:170}
-}
-function useWarmPhoto(r,elem){
- const key=url(r),blob=rawPhotos.get(key)
- if(!blob)return key
- rawPhotos.delete(key);rawPhotos.set(key,blob)
- const src=URL.createObjectURL(blob)
- const free=()=>URL.revokeObjectURL(src)
- elem.addEventListener('load',free,{once:true})
- elem.addEventListener('error',free,{once:true})
- elem.releaseWarm=free
- return src
-}
-async function readAhead(r,plan){
- const key=url(r),cap=rawCap()
- if(rawPhotos.has(key)||inFlight.has(key)||!r.size||r.size>Math.min(12*MiB,cap)||reserved+r.size>cap)return
- if(!/\.(jpe?g|webp|png|avif)$/i.test(r.rel))return
- const ctrl=new AbortController()
- inFlight.set(key,ctrl);reserved+=r.size
- trimPhotos(Math.max(0,cap-reserved))
- const start=performance.now()
- requestAfter=start+Math.max(75,1000*r.size/plan.rate)
- try{
-  const res=await fetch(key,{signal:ctrl.signal,priority:'low',cache:'force-cache'})
-  if(!res.ok||Number(res.headers.get('Content-Length'))!==r.size){ctrl.abort();return}
-  const blob=await res.blob()
-  if(!ctrl.signal.aborted&&allowed()&&blob.size===r.size&&viewer.open){
-   rawPhotos.set(key,blob);rawBytes+=blob.size;trimPhotos(rawCap())
-  }
-  if(performance.now()-start>900)throttleUntil=performance.now()+4000
- }catch{}finally{
-  reserved-=r.size;inFlight.delete(key)
+ const depth=tier?Math.max(1,Math.floor(cfg.photos*[0,.08,.45,1][tier])):0
+ const offsets=[],dir=direction||1
+ let front=0,back=0
+ for(let i=1;i<=depth*2;i++){
+  offsets.push(i%(steady?5:2)===0?-dir*(++back):dir*(++front))
  }
+ return {offsets,depth,parallel:tier===3?2:1,
+         rate:Math.min([0,3,10,24][tier],Math.max(3,5+speed*4))*MiB,
+         delay:tier===1?350:fast?35:steady?80:140}
+}
+function activeJobs(){
+ let n=0
+ for(const j of inFlight.values())if(!j.demand)n++
+ return n
+}
+function requestAsset(key,expected,demand=false){
+ const hit=cached(key,demand)
+ if(hit)return Promise.resolve(hit)
+ const running=inFlight.get(key)
+ if(running&&!running.ctrl.signal.aborted){
+  if(demand)running.demand=true
+  return running.promise
+ }
+ const cap=rawCap()
+ if(!cap||expected>Math.min(cap,32*MiB)||reserved+expected>cap||inFlight.size>=(demand?3:2))return Promise.resolve(null)
+ const job={ctrl:new AbortController(),demand}
+ const start=performance.now()
+ reserved+=expected
+ inFlight.set(key,job)
+ job.promise=(async()=>{
+  try{
+   const res=await fetch(key,{signal:job.ctrl.signal,priority:demand?'high':'low',cache:'force-cache'})
+   const bytes=Number(res.headers.get('Content-Length'))
+   if(!res.ok||!bytes||bytes>expected){job.ctrl.abort();return null}
+   const blob=await res.blob()
+   if(job.ctrl.signal.aborted||blob.size!==bytes)return null
+   if(performance.now()-start>900)throttleUntil=performance.now()+4000
+   return keep(key,blob,blob.size)
+  }catch{return null}
+  finally{
+   reserved-=expected
+   if(inFlight.get(key)===job)inFlight.delete(key)
+  }
+ })()
+ return job.promise
+}
+function showThumb(img,r){
+ const key=url(r)+'?thumb',hit=cached(key)
+ img.src=hit?objectSrc(hit):key
+ if(hit)img.onerror=()=>{img.onerror=null;img.src=key}
+}
+let lastGridPage=0,gridDirection=1
+function warmPages(){
+ clearTimeout(nearTimer)
+ const ticket=++nearToken
+ if(page!==lastGridPage)gridDirection=Math.sign(page-lastGridPage)
+ lastGridPage=page
+ if(!prefs.adjacent||!allowed()||budget.level<2||viewer.open)return
+ const key=memoryKey(),pos=page,stamp=generation
+ const active=()=>nearToken===ticket&&stamp===generation&&key===memoryKey()&&pos===page&&!viewer.open&&allowed()&&budget.level>=2
+ nearTimer=setTimeout(async()=>{
+  const cfg=limits(rawCap()/MiB),depth=budget.level===3?cfg.pages:Math.ceil(cfg.pages/2)
+  const pages=[]
+  for(let dist=1;dist<=depth;dist++)for(const sign of [gridDirection,-gridDirection]){
+   const n=pos+sign*dist
+   if(!active())return
+   if(n<0||n*pageSize>=data.count)continue
+   try{
+    const d=await getPage(n,false,true)
+    pages.push(sign>0?d.items:d.items.reverse())
+   }catch{}
+  }
+  for(let i=0;i<cfg.thumbs;i++)for(const rows of pages){
+   if(!active())return
+   const r=rows[i]
+   if(!r||pool.has(url(r)+'?thumb'))continue
+   await requestAsset(url(r)+'?thumb',512*1024)
+   await new Promise(resolve=>setTimeout(resolve,budget.level===3?60:160))
+  }
+ },350)
 }
 function warmPhotos(i){
- if(!prefs.adaptive)return
  const now=performance.now(),idx=page*pageSize+i,diff=idx-lastIndex
  if(lastIndex>=0&&Math.abs(diff)===1&&now-lastFlip<3500){
   const step=Math.sign(diff)
@@ -775,29 +853,41 @@ function warmPhotos(i){
   speed=Math.min(8,1000/Math.max(100,now-lastFlip))*.6+speed*.4
  }else{speed=0;direction=0;runLength=0}
  lastFlip=now;lastIndex=idx
- clearTimeout(photoTimer);clearTimeout(idleTimer)
+ clearTimeout(photoTimer);clearTimeout(nearTimer);++nearToken
  const ticket=++warmToken
- idleTimer=setTimeout(()=>stopWarming(true),30000)
- if(!allowed())return
+ if(!prefs.adaptive||!allowed())return
  const plan=prefetchPlan(),queue=plan.offsets.map(n=>idx+n).filter(n=>n>=0&&n<data.count)
- const active=()=>ticket===warmToken&&allowed()&&viewer.open&&performance.now()-now<4600
+ const active=()=>ticket===warmToken&&allowed()&&viewer.open
+ let considered=0,planned=0
+ const pages=new Map([[page,viewRows]])
  async function pump(){
-  if(!active()||!queue.length)return
+  if(!active()||!queue.length||considered>=plan.depth)return
   const wait=requestAfter-performance.now()
-  if(inFlight.size>=plan.parallel||wait>0){photoTimer=setTimeout(pump,Math.max(90,wait));return}
-  const next=queue.shift(),at=Math.floor(next/pageSize)
-  try{
-   const rows=at===page?viewRows:(await getPage(at)).items
-   if(!active())return
-   const r=rows[next%pageSize]
-   if(r)readAhead(r,plan)
-  }catch{}
-  if(active())photoTimer=setTimeout(pump,85)
+  if(activeJobs()>=plan.parallel||wait>0){photoTimer=setTimeout(pump,Math.max(50,wait));return}
+  while(queue.length&&considered<plan.depth){
+   const next=queue.shift(),at=Math.floor(next/pageSize)
+   try{
+    if(!pages.has(at))pages.set(at,(await getPage(at,false,true)).items)
+    if(!active())return
+    const r=pages.get(at)[next%pageSize]
+    if(!r||!r.size||r.size>32*MiB||!/\.(jpe?g|webp|png|avif)$/i.test(r.rel))continue
+    ++considered
+    planned+=r.size
+    if(planned>rawCap()*.65)return
+    if(pool.has(url(r))||inFlight.has(url(r)))continue
+    requestAfter=performance.now()+Math.max(50,1000*r.size/plan.rate)
+    requestAsset(url(r),r.size)
+    break
+   }catch{}
+  }
+  if(active()&&queue.length)photoTimer=setTimeout(pump,50)
  }
  photoTimer=setTimeout(pump,plan.delay)
 }
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden){stopWarming(true);clearTimeout(nearTimer)}
+ if(document.hidden)stopWarming()
+ else if(viewer.open)warmPhotos(current)
+ else if(data)warmPages()
 })
 function pagerUI(){
  const total=Math.max(1,Math.ceil(data.count/pageSize))
@@ -861,7 +951,8 @@ async function locate(anchor,guess,delta){
 viewer.onclose=async()=>{
  const anchor=viewRows[current]
  ++seq
- stopWarming(true);lastIndex=-1;stage.firstChild?.releaseWarm?.()
+ ++frameTicket;++warmToken;clearTimeout(photoTimer);lastIndex=-1
+ stage.removeAttribute('aria-busy');viewer.querySelector('.viewerBottom').inert=false
  photo=null;drag=null;viewRows=[];stage.replaceChildren()
  await writing
  if(viewer.open)return
@@ -973,6 +1064,7 @@ document.addEventListener('keydown',e=>{
  const columns=getComputedStyle($('grid')).gridTemplateColumns.split(' ').length
  const delta={a:-1,d:1,w:-columns,s:columns,arrowleft:-1,arrowright:1,arrowup:-columns,arrowdown:columns}[key]
  if(delta){e.preventDefault();move(delta);return}
+ if(viewer.open&&stage.hasAttribute('aria-busy')){e.preventDefault();return}
  if(key==='3'){e.preventDefault();if(!e.repeat)collect([viewer.open?viewRows[current]:data.items[cursor]]);return}
  if(['1','2',' '].includes(key)){
   e.preventDefault()
@@ -1020,7 +1112,7 @@ function render(d){
  d.items.forEach((r,i)=>{
    const b=document.createElement('button');b.className='tile';b.dataset.id=r.id;b.title=r.rel
    b.innerHTML='<img loading="lazy"><em></em><i></i><span></span>'
-   const img=b.firstChild;img.alt=r.rel.split('/').pop();img.src=url(r)+'?thumb'
+   const img=b.firstChild;img.alt=r.rel.split('/').pop();showThumb(img,r)
    tagTile(b,r)
    b.onfocus=()=>{if(!viewer.open)cursor=i}
    b.querySelector('span').textContent=r.day+'　'+size(r.size)
@@ -1056,7 +1148,7 @@ function describe(){
  $('consequence').textContent=(phone?'手机永久删除 '+phone+' 项（'+size(review.phoneSize)+'）。':'')+
  (pc?'电脑移除 '+pc+' 项，优先使用 Windows 回收站，无法回收时可能永久删除。':'')+
  (target()==='pc'?'下次导入会跳过手机上的相同版本。':'')+
- (target()==='phone'?'仅在电脑的项目自动跳过。':'')+'移动硬盘副本保留。'+(review.favorites?'含 '+review.favorites+' 项收藏，独立收藏副本会保留。':'')
+ (target()==='phone'?'仅在电脑的项目自动跳过。':'')+'移动硬盘副本保留。'+(review.favorites?'含 '+review.favorites+' 项收藏，已写入的独立副本会保留。':'')+(review.waiting?'注意：其中 '+review.waiting+' 项尚未核验，删除原片可能导致收藏丢失。':'')
  $('remove').textContent={both:'确认双端删除',pc:'确认仅删电脑',phone:'确认仅删手机'}[target()]
  $('remove').disabled=busy||!(phone+pc)
 }
@@ -1100,7 +1192,6 @@ $('bind').onclick=async()=>{
  const drive=keys.find(k=>d&&k[0]===d.trim().toUpperCase())
  if(drive&&confirm('将原片增量备份到 '+drive+drives[drive]+'，运行期间插入自动补齐。'))await api('/action/bind',{drive})
 }
-let markingBlocked=false
 let cleanJob=null,cleanTimer,cleanRequest=0
 function showCleanup(s){
  const box=$('cleanPanel')
@@ -1187,8 +1278,7 @@ async function poll(){
  try{
  const s=await api('/state')
  if(ticket!==cleanRequest)return
- const writingMedia=s.busy&&s.task!=='import'
- markingBlocked=writingMedia&&s.task!=='cleanup'
+ const writingMedia=s.busy&&!['import','favorites'].includes(s.task)
  $('heart').disabled=$('collect').disabled=writingMedia
  if((lastCatalog!==undefined&&s.version!==lastCatalog)||busy!==s.busy)clearPages()
  lastCatalog=s.version
@@ -1230,13 +1320,13 @@ function showPhotoMenu(e,row,index){
  button('remove').textContent=busy?'删除（当前任务结束后可用）':'删除'+(grouped?'所选 '+items.length+' 项':'这张照片')+'…'
  button('remove').disabled=busy
  button('favorite').disabled=$('heart').disabled
- for(const action of ['delete','maybe','reset'])button(action).disabled=markingBlocked
+ for(const action of ['delete','maybe','reset'])button(action).disabled=false
  ;(viewer.open?viewer:document.body).append(photoMenu)
  photoMenu.hidden=false
  photoMenu.style.left=Math.max(4,Math.min(e.clientX,innerWidth-photoMenu.offsetWidth-8))+'px'
  photoMenu.style.top=Math.max(4,Math.min(e.clientY,innerHeight-photoMenu.offsetHeight-8))+'px'
 }
-stage.oncontextmenu=e=>showPhotoMenu(e,viewRows[current],current)
+stage.oncontextmenu=e=>stage.hasAttribute('aria-busy')?e.preventDefault():showPhotoMenu(e,viewRows[current],current)
 photoMenu.oncontextmenu=e=>e.preventDefault()
 photoMenu.onclick=async e=>{
  const action=e.target.closest('button')?.dataset.do

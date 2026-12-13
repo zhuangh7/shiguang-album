@@ -678,7 +678,7 @@ def report(message):
 # Guard only the confirmed rows while cleanup runs. Never expand a running batch.
 cleanup_ids=set()
 
-def start(job,importing=False,cleaning=()):
+def start(job,importing=False,cleaning=(),task='write'):
     def worker():
         global last_drive
         pythoncom.CoInitialize()
@@ -696,7 +696,7 @@ def start(job,importing=False,cleaning=()):
         if state['busy']: abort(409)
         if importing: state.update(progressAt=None)
         cleanup_ids.update(r['id'] for r in cleaning)
-        state.update(task='cleanup' if cleaning else 'import' if importing else 'write',
+        state.update(task='cleanup' if cleaning else 'import' if importing else task,
                      busy=True,message='正在连接设备…')
         threading.Thread(target=worker).start()
 
@@ -901,8 +901,8 @@ def action_api(action):
     global plan,last_drive
     data=request.get_json()
     with lock,closing(database()) as db:
-        allow_mark=action=='mark' and state['task'] in ('cleanup','import')
-        allow_favorite=action=='favorite' and state['task']=='import'
+        allow_mark=action=='mark'  # local transaction; active cleanup rows are checked below
+        allow_favorite=action=='favorite' and state['task'] in ('import','favorites')
         if state['busy'] and not (allow_mark or allow_favorite):
             return jsonify(error='请等待当前任务完成'),409
         if action in ('import','camera','rescan'):
@@ -952,7 +952,8 @@ def action_api(action):
             rows=selection(db,data)
             if not rows: abort(409)
             plan=(secrets.token_hex(20),fingerprint(rows),time.time()+300,data)
-            return jsonify(token=plan[0],favorites=sum(bool(db.execute('select 1 from favorites where digest=?',(r['digest'],)).fetchone()) for r in rows),count=len(rows),size=sum(r['size'] for r in rows),
+            waiting=sum(bool(db.execute("select 1 from favorites where digest=? and status='queued'",(r['digest'],)).fetchone()) for r in rows)
+            return jsonify(token=plan[0],waiting=waiting,favorites=sum(bool(db.execute('select 1 from favorites where digest=?',(r['digest'],)).fetchone()) for r in rows),count=len(rows),size=sum(r['size'] for r in rows),
                            phone=sum(r['present'] for r in rows),phoneSize=sum(r['size'] for r in rows if r['present']),
                            maybe=sum(r['mark']=='maybe' for r in rows))
         elif action=='remove':
@@ -1002,7 +1003,7 @@ def monitor():
                 if batch[1] and (tuple(batch)!=failed_batch or favorite_retry.is_set()):
                     favorite_retry.clear()
                     failed_batch=tuple(batch)
-                    start(lambda db:sync_favorites(db,connect(),report))
+                    start(lambda db:sync_favorites(db,connect(),report),task='favorites')
                     continue
                 if not batch[1]: failed_batch=None
             binding=ROOT/'备份盘.txt'
