@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(dir='.') as td:
   assert post('review',scope='filter',view='marked',q='1.jpg').json['count']==1
   assert post('review',scope='filter',view='all').status_code==400
   assert post('remove',token='bad',target='both').status_code==409
-  env['start']=lambda fn:fn(db)
+  env['start']=lambda fn, **kwargs:fn(db)
   for i,target in enumerate(['phone','pc','both']):
    item=items[i]
    rev=post('review',scope='selected',items=[item]).json

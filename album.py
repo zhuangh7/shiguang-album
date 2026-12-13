@@ -194,7 +194,11 @@ def snapshot(src,base,report):
         if count<0:
             raise IOError(f'{base} 无法取得项目数')
         report(f'列出 {base} · {count} 个条目')
-        entries=list(iter(items)) if not attempt else [items.Item(i) for i in range(count)]
+        entries=[]
+        stream=iter(items) if not attempt else (items.Item(i) for i in range(count))
+        for entry in stream:
+            entries.append(entry)
+            pulse()
         if len(entries)==count==items.Count and all(x is not None for x in entries):
             if count or base!='DCIM/Camera':
                 return entries
@@ -344,7 +348,8 @@ def spawn_reader():
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
         encoding='utf8',creationflags=subprocess.CREATE_NO_WINDOW)
 
-def guarded_import(db,only=None,timeout=90):
+def guarded_import(db,only=None,timeout=90,list_timeout=None):
+    if list_timeout is None: list_timeout=360 if timeout==90 else timeout
     todo=pending()
     explicit=set(todo)
     queue=list(only if only is not None else SOURCES)
@@ -385,7 +390,8 @@ def guarded_import(db,only=None,timeout=90):
                 offset=0
             report('读取目录 '+base+' · 等待手机响应')
             last=time.monotonic()
-            with lock: state.update(progressAt=time.time(),speed=0)
+            limit=timeout
+            with lock: state.update(progressAt=time.time(),speed=0,limit=limit)
             try:
                 proc.stdin.write(json.dumps([base,tally,base in explicit or base not in SOURCES])+'\n')
                 proc.stdin.flush()
@@ -398,8 +404,8 @@ def guarded_import(db,only=None,timeout=90):
                         next_check=now+5
                     try: event=q.get(timeout=.5)
                     except ipc.Empty:
-                        if time.monotonic()-last>=timeout:
-                            raise TimeoutError(f'{timeout} 秒无进展')
+                        if time.monotonic()-last>=limit:
+                            raise TimeoutError(f'{limit} 秒无进展')
                         continue
                     kind=event[0]
                     if kind=='error': raise RuntimeError(event[1])
@@ -411,7 +417,9 @@ def guarded_import(db,only=None,timeout=90):
                     with lock:
                         state.update(progressAt=time.time(),speed=round((offset-samples[0][1])/max(.5,last-samples[0][0])/1048576,1))
                     if kind=='progress':
-                        report(event[1])
+                        # Shell FolderItems.Count may block until the entire MTP listing is ready.
+                        limit=list_timeout if event[1].startswith(('读取目录 ','列出 ')) else timeout
+                        with lock: state.update(message=event[1],limit=limit)
                         counters=re.search(r'已检查 (\d+) · 新增 (\d+) · 异常 (\d+)$',event[1])
                         if counters: tally=list(map(int,counters.groups()))
                     if kind!='done': continue
@@ -637,7 +645,10 @@ def status():
 def report(message):
     with lock: state.update(message=message)
 
-def start(job,importing=False):
+# Guard only the confirmed rows while cleanup runs. Never expand a running batch.
+cleanup_ids=set()
+
+def start(job,importing=False,cleaning=()):
     def worker():
         global last_drive
         pythoncom.CoInitialize()
@@ -648,12 +659,15 @@ def start(job,importing=False):
         finally:
             pythoncom.CoUninitialize()
         with lock:
+            cleanup_ids.clear()
             if importing: last_drive=None
             state.update(task='',busy=False,message=message,revision=state['revision']+1)
     with lock:
         if state['busy']: abort(409)
         if importing: state.update(progressAt=None)
-        state.update(task='import' if importing else 'write',busy=True,message='正在连接设备…')
+        cleanup_ids.update(r['id'] for r in cleaning)
+        state.update(task='cleanup' if cleaning else 'import' if importing else 'write',
+                     busy=True,message='正在连接设备…')
         threading.Thread(target=worker).start()
 
 def scope_sql(args):
@@ -766,10 +780,14 @@ def action_api(action):
     global plan,last_drive
     data=request.get_json()
     with lock,closing(database()) as db:
-        if state['busy'] and not (action in ('mark','favorite') and state['task']=='import'):
+        allow_mark=action=='mark' and state['task'] in ('cleanup','import')
+        allow_favorite=action=='favorite' and state['task']=='import'
+        if state['busy'] and not (allow_mark or allow_favorite):
             return jsonify(error='请等待当前任务完成'),409
         if action=='import':
             start(guarded_import,True)
+        elif action=='camera':
+            start(lambda db:guarded_import(db,['DCIM/Camera']),True)
         elif action=='rescan':
             path=data.get('path')
             if not isinstance(path,str) or path not in pending(): abort(400)
@@ -790,11 +808,17 @@ def action_api(action):
             favorite_retry.set()
             return jsonify(ok=True,count=queued_count(db))
         elif action=='mark':
+            if state['task']=='cleanup':
+                if data.get('scope')!='selected': abort(400)
+                if any(item.get('id') in cleanup_ids for item in data.get('items',[])):
+                    return jsonify(error='所选照片中有本批正在清理的项目，请取消选中这些照片后再标记。'),409
             mark=data.get('mark')
             if mark not in ('delete','maybe',''): abort(400)
             with db:
                 db.execute('begin immediate')
                 rows=selection(db,data)
+                if any(r['id'] in cleanup_ids for r in rows):
+                    return jsonify(error='本批正在清理的照片无法修改标记。'),409
                 db.executemany('update media set mark=? where rowid=?',[(mark,r['id']) for r in rows])
             plan=None
             zone,values=scope_sql(data)
@@ -817,7 +841,7 @@ def action_api(action):
             if target=='phone': rows=[r for r in rows if r['present']]
             if not rows: abort(409)
             plan=None
-            start(lambda db:cleanup(db,rows,target,report))
+            start(lambda db:cleanup(db,rows,target,report),cleaning=rows)
         elif action=='bind':
             drives=available()
             if data.get('drive') not in drives: return jsonify(error='请先接入指定移动硬盘'),400

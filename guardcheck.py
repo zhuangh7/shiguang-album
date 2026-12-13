@@ -24,6 +24,9 @@ def fake_reader(root):
     def slow_folder(src, base, report):
         if base == 'Pictures' and (root / 'stall').exists():
             time.sleep(20)
+        if base == 'DCIM/Camera':
+            report('读取目录 ' + base + ' · 等待手机返回列表')
+            time.sleep(3.4)
         if base == 'Movies':
             for _ in range(6):
                 env['pulse'](1000)
@@ -46,7 +49,7 @@ def run(root):
             return db.execute('select count(*) from media').fetchone()[0]
 
         run_import = env['guarded_import']
-        print(run_import(db, ['DCIM', 'Pictures', 'Movies', 'Download'], timeout=3))
+        print(run_import(db, ['DCIM', 'Pictures', 'Movies', 'Download'], timeout=3, list_timeout=5))
         assert list(env['pending']()) == ['Pictures']
         assert count() == 3
         (root / 'stall').rename(root / 'clear')
@@ -54,7 +57,7 @@ def run(root):
         env['spawn_reader'] = spawn
         print(env['guarded_import'](db, list(env['pending']()), timeout=3))
         assert not env['pending']() and count() == 4
-        print(run_import(db, ['DCIM'], timeout=3))
+        print(run_import(db, ['DCIM'], timeout=3, list_timeout=5))
         assert count() == 4
 
 

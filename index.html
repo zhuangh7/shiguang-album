@@ -93,15 +93,38 @@ aside{overflow-y:auto;scrollbar-width:thin}
 #here{overflow-wrap:anywhere;white-space:normal;text-align:left;font-weight:bold}
 #leaveFolder{margin-left:auto}
 @media(max-width:800px){#quick{display:none}#pickFolder{border:0;margin:0}#folderHead{padding:14px}#folderSearch{width:100%}}
+#cleanPanel{--ink:#145e4b;--accent:#25886c;position:sticky;top:10px;z-index:5;margin:18px 0;padding:17px 20px 15px;border:1px solid #cddfd6;border-radius:16px;background:linear-gradient(115deg,#f6fbf7,#eaf5ef);box-shadow:0 4px 14px #1a473508;color:var(--ink);font-variant-numeric:tabular-nums}
+#cleanPanel .cleanHead,#cleanPanel .cleanFoot{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#cleanPanel .cleanLabel{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+#cleanTitle{font-size:16px;font-weight:600}
+#cleanScope{font-size:12px;border-radius:7px;padding:4px 9px;background:#ffffffb8}
+#cleanPercent{font:600 24px/1.1 "Segoe UI",sans-serif;letter-spacing:-.6px}
+#cleanTrack{height:9px;background:#183f3014;border-radius:20px;position:relative;overflow:hidden;margin:14px 0 10px}
+#cleanFill{height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,var(--ink),var(--accent));transition:width .55s cubic-bezier(.22,.7,.3,1)}
+#cleanPanel[data-phase=running] #cleanTrack:after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 25%,#ffffff75 49%,transparent 73%);animation:cleanSweep 2.2s ease-in-out infinite}
+#cleanDot{display:inline-block;width:8px;height:8px;background:var(--accent);border-radius:50%;margin:0 3px}
+#cleanPanel[data-phase=running] #cleanDot{animation:cleanPulse 1.55s ease-out infinite}
+#cleanPanel .cleanFoot{font-size:13px;color:#45645a;flex-wrap:wrap;gap:5px}
+#cleanPanel[data-phase=stopped]{--ink:#913a27;--accent:#cd633f;background:#fff6ed;border-color:#eccbbb}
+#cleanError{margin-top:9px;overflow-wrap:anywhere;font-size:13px}
+@keyframes cleanSweep{from{transform:translateX(-90%)}to{transform:translateX(90%)}}
+@keyframes cleanPulse{0%{box-shadow:0 0 0 0 #30866665}90%,100%{box-shadow:0 0 0 6px #30866600}}
+@media(prefers-reduced-motion:reduce){#cleanPanel #cleanFill{transition:none}#cleanPanel[data-phase=running] #cleanDot,#cleanPanel[data-phase=running] #cleanTrack:after{animation:none}}
 </style>
 <aside><div class="logo"><span class="iris"></span>拾光</div><div id="nav" style="display:contents"></div><button id="pickFolder"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18"/></svg>相册与文件夹<b id="folderTotal"></b></button><div id="quick"></div><div class="end"></div><small>存储位置</small><button id="open">电脑原片目录 ↗</button><button id="bind">绑定移动硬盘</button></aside>
 <dialog id="folders" aria-label="相册与文件夹"><div id="folderHead"><div class="flex"><h2>相册与文件夹</h2><div><button id="allFolders">全部照片</button><button id="folderClose" aria-label="关闭">✕</button></div></div>
 <div class="flex"><div><button id="albumTab">相册</button><button id="treeTab">文件夹（含子目录）</button></div><input id="folderSearch" type="search" placeholder="查找相册名称或路径"></div></div><div id="folderCards"></div></dialog>
-<main><div id="locationBar" hidden><button id="here"></button><span>仅在此范围内筛选</span><button id="leaveFolder">返回全部照片　×</button></div><header><div><h1 id="title">全部照片</h1><div class="sub" id="summary"></div></div><button id="import" class="primary">↓　从手机导入</button></header>
+<main><div id="locationBar" hidden><button id="here"></button><span>仅在此范围内筛选</span><button id="leaveFolder">返回全部照片　×</button></div><header><div><h1 id="title">全部照片</h1><div class="sub" id="summary"></div></div><div class="flex" style="flex-wrap:wrap"><button id="cameraOnly" class="primary" title="只扫描 DCIM/Camera，自动跳过已入库的原片">↓　导入相机</button><button id="import" class="outline">扫描全部目录</button></div></header>
 <div id="favoriteInfo" hidden><span id="favNote"></span><button class="outline" id="retryFav">核对并补齐</button></div><div id="status">正在读取图库…</div>
 <div id="telemetry" hidden style="color:#397061;font-size:13px;margin:10px 0"></div>
 <details id="missed" hidden style="margin:14px 0;padding:13px 16px;border-radius:12px;background:#faf0df;color:#764716">
 <summary style="cursor:pointer"></summary><div id="retryList"></div></details>
+<section id="cleanPanel" hidden aria-label="清理进度">
+ <div class="cleanHead"><div class="cleanLabel"><span id="cleanDot"></span><strong id="cleanTitle" role="status"></strong><span id="cleanScope" hidden></span></div><span id="cleanPercent"></span></div>
+ <div id="cleanTrack" role="progressbar" aria-label="已完成清理" aria-valuemin="0"><div id="cleanFill"></div></div>
+ <div class="cleanFoot"><span id="cleanCount"></span><span id="cleanHint" hidden>可继续挑片，新标记留待下次确认</span><span id="cleanRest"></span></div>
+ <div id="cleanError" hidden></div>
+</section>
 <section id="progressBox" hidden>
 <div><strong>本次导入</strong><span id="totals"></span></div>
 <progress id="folderBar" aria-label="当前目录进度"></progress>
@@ -624,10 +647,15 @@ $('removeSelected').onclick=()=>checkDelete(false)
 $('remove').onclick=async()=>{
  $('remove').disabled=true
  try{
-  await api('/action/remove',{token,target:target()})
+  const dest=target()
+  const total=dest==='phone'?review.phone:review.count
+  await api('/action/remove',{token,target:dest})
+  cleanJob={count:0,total,scope:{both:'手机与电脑',phone:'仅手机',pc:'仅电脑'}[dest]}
+  $('cleanFill').style.width='0%'
   viewer.close();chosen.clear();paint();await poll()
  }finally{$('confirm').close()}
 }
+$('cameraOnly').onclick=async()=>{await api('/action/camera',{});poll()}
 $('first').onclick=$('import').onclick=async()=>{await api('/action/import',{});poll()}
 $('open').onclick=()=>api('/action/open',{})
 $('bind').onclick=async()=>{
@@ -637,7 +665,50 @@ $('bind').onclick=async()=>{
  const drive=keys.find(k=>d&&k[0]===d.trim().toUpperCase())
  if(drive&&confirm('将原片增量备份到 '+drive+drives[drive]+'，运行期间插入自动补齐。'))await api('/action/bind',{drive})
 }
+let markingBlocked=false
+let cleanJob=null,cleanTimer,cleanRequest=0
+function showCleanup(s){
+ const box=$('cleanPanel')
+ const progress=s.message.match(/^清理中\s*·\s*完成\s*(\d+)\s*\/\s*(\d+)/)
+ const done=!s.busy&&s.message.match(/^已处理 (\d+) 项$/)
+ const stopped=!s.busy&&cleanJob&&s.message.startsWith('任务中止')
+ if(s.busy&&progress){
+  const total=Number(progress[2]),count=Number(progress[1])
+  if(!cleanJob||cleanJob.total!==total||cleanJob.count>count)cleanJob={total,count,scope:''}
+  cleanJob.count=count
+ }else if(done){
+  const total=Number(done[1])
+  if(!cleanJob||cleanJob.total!==total)cleanJob={total,scope:''}
+  cleanJob.count=total
+ }else if(!stopped){
+  box.hidden=true
+  if(!s.busy||!['cleanup','write'].includes(s.task))cleanJob=null
+  return false
+ }
+ const {total,count,scope}=cleanJob
+ const pct=done?100:Math.min(99.9,Math.floor(count*1000/Math.max(1,total))/10)
+ box.hidden=false
+ box.dataset.phase=done?'complete':stopped?'stopped':'running'
+ $('cleanTitle').textContent=done?'清理完成':stopped?'清理已停止':'正在清理'
+ $('cleanPercent').textContent=pct+'%'
+ $('cleanScope').hidden=!scope
+ $('cleanScope').textContent=scope
+ $('cleanTrack').setAttribute('aria-valuemax',total)
+ $('cleanTrack').setAttribute('aria-valuenow',count)
+ $('cleanFill').style.width=pct+'%'
+ $('cleanCount').textContent=(stopped?'上次确认完成 ':'已完成 ')+count.toLocaleString()+' / '+total.toLocaleString()+' 项'
+ $('cleanHint').hidden=s.task!=='cleanup'||!s.busy
+ $('cleanRest').textContent=done?'全部处理完毕':stopped?'请核对处理结果':'剩余 '+(total-count).toLocaleString()+' 项'
+ $('cleanError').hidden=!stopped
+ $('cleanError').textContent=stopped?s.message:''
+ return true
+}
 function showProgress(s){
+ if(showCleanup(s)){
+  $('progressBox').hidden=true
+  $('status').hidden=true
+  return
+ }
  const match=s.message.match(/^(.+?) · (\d+)\/(\d+) · (已检查 .+)$/)
  const visible=s.busy && !!match
  $('progressBox').hidden=!visible
@@ -657,7 +728,7 @@ function diagnostics(s){
  box.hidden=!live
  if(live){
   const age=Math.max(0,Math.floor(Date.now()/1000-s.progressAt))
-  box.textContent='USB 读取 '+(age>3?0:s.speed)+' MB/s　·　最后进展 '+age+' 秒前　·　系统 MTP 超时 '+(s.driver??'未知')+' 次　·　90 秒无进展自动跳过'
+  box.textContent='USB 读取 '+(age>3?0:s.speed)+' MB/s　·　最后进展 '+age+' 秒前　·　系统 MTP 超时 '+(s.driver??'未知')+' 次　·　'+(s.limit===360?'读取目录列表，最长等待 6 分钟':'90 秒无进展自动跳过')
  }
  const rows=Object.entries(s.skipped||{})
  const key=JSON.stringify([rows,s.busy,live?true:false])
@@ -676,18 +747,28 @@ function diagnostics(s){
  }
 }
 async function poll(){
+ clearTimeout(cleanTimer)
+ const ticket=++cleanRequest
  try{
  const s=await api('/state')
+ if(ticket!==cleanRequest)return
  const writingMedia=s.busy&&s.task!=='import'
+ markingBlocked=writingMedia&&s.task!=='cleanup'
  $('heart').disabled=$('collect').disabled=writingMedia
  busy=s.busy
  $('status').textContent=s.message;$('status').classList.toggle('live',busy)
  showProgress(s)
  diagnostics(s)
  $('bind').textContent=s.bound?'更换备份盘':'绑定移动硬盘'
- for(const k of ['import','first','review','bind','removeSelected','retryFav'])$(k).disabled=busy
+ for(const k of ['import','cameraOnly','first','review','bind','removeSelected','retryFav'])$(k).disabled=busy
  if(photoMenu.hidden && !viewer.open && !moving && !$('confirm').open && (rev!==s.revision || (busy && !page && !document.activeElement.closest('.tile') && !chosen.size && !document.querySelector('dialog[open]') && Date.now()-(window.lastSync||0)>9000))){if(rev!==undefined&&rev!==s.revision)refreshFolders();rev=s.revision;window.lastSync=Date.now();await load()}
- }catch(e){$('progressBox').hidden=true;$('status').hidden=false;$('status').textContent='本地连接中断，请重新启动拾光'}
+ }catch(e){
+  if(ticket!==cleanRequest)return
+  $('cleanPanel').hidden=true;$('progressBox').hidden=true;$('status').hidden=false
+  $('status').textContent='暂时无法获取进度，正在重试…'
+ }finally{
+  if(ticket===cleanRequest)cleanTimer=setTimeout(poll,!$('cleanPanel').hidden&&$('cleanPanel').dataset.phase==='running'?650:1800)
+ }
 }
 const photoMenu=$('photoMenu')
 let menuContext=null
@@ -708,10 +789,10 @@ function showPhotoMenu(e,row,index){
  heading.title=label+' · '+row.rel
  button('toggle').textContent=grouped?'取消选中这张':'选中这张'
  button('preview').hidden=viewer.open
- button('remove').textContent=busy?'删除（传输结束后可用）':'删除'+(grouped?'所选 '+items.length+' 项':'这张照片')+'…'
+ button('remove').textContent=busy?'删除（当前任务结束后可用）':'删除'+(grouped?'所选 '+items.length+' 项':'这张照片')+'…'
  button('remove').disabled=busy
  button('favorite').disabled=$('heart').disabled
- for(const action of ['delete','maybe','reset'])button(action).disabled=$('heart').disabled
+ for(const action of ['delete','maybe','reset'])button(action).disabled=markingBlocked
  ;(viewer.open?viewer:document.body).append(photoMenu)
  photoMenu.hidden=false
  photoMenu.style.left=Math.max(4,Math.min(e.clientX,innerWidth-photoMenu.offsetWidth-8))+'px'
@@ -758,5 +839,5 @@ viewer.addEventListener('close',hidePhotoMenu)
 const restored=JSON.parse(sessionStorage.getItem('albumPath')||'null')
 if(restored?.folder)chooseAlbum(restored.folder,restored.tree)
 refreshFolders()
-poll();setInterval(poll,1800)
+poll()
 </script></html>
