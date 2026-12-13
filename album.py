@@ -670,7 +670,26 @@ def start(job,importing=False,cleaning=()):
                      busy=True,message='正在连接设备…')
         threading.Thread(target=worker).start()
 
+# Match the final extension, including the dot. Sidecar files only appear in All.
+VIDEO_SUFFIXES = ('.mp4','.mov','.mkv','.avi','.3gp','.m4v','.webm','.mpg','.mts')
+PHOTO_SUFFIXES = tuple('.'+ext for ext in sorted(MEDIA-{'aae','xmp'}) if '.'+ext not in VIDEO_SUFFIXES)
+
+def suffix_sql(suffixes):
+    clauses=[]
+    for length in sorted(set(map(len,suffixes))):
+        values=','.join(repr(s) for s in suffixes if len(s)==length)
+        clauses.append(f'lower(substr(rel,-{length})) in ({values})')
+    return '('+' or '.join(clauses)+')'
+
+KINDS={'all':'1','photo':suffix_sql(PHOTO_SUFFIXES),'video':suffix_sql(VIDEO_SUFFIXES)}
+
 def scope_sql(args):
+    kind=args.get('kind','all')
+    if not isinstance(kind,str) or kind not in KINDS: abort(400)
+    zone,values=folder_sql(args)
+    return zone+' and '+KINDS[kind],values
+
+def folder_sql(args):
     path=args.get('folder','')
     if not isinstance(path,str) or (path and any(part in ('','.','..') for part in path.split('/'))):
         abort(400)
@@ -704,7 +723,7 @@ def photos():
 
 def listing(args,db=None):
     filters={'favorites':'digest in (select digest from favorites)','all':'1','phone':'present=1','local':'present=0','marked':"mark='delete'",'maybe':"mark='maybe'",'legacy':"mark='仅电脑'",
-             'video':"lower(substr(rel,-4)) in ('.mp4','.mov','.mkv','.avi','.3gp','.m4v','webm','.mpg','.mts')",
+             'video':KINDS['video'],
              'screen':"lower(rel) like '%screen%'"}
     if args.get('view','all') not in filters: abort(400)
     where=filters[args.get('view','all')]
@@ -722,7 +741,7 @@ def listing(args,db=None):
         count=db.execute('select count(*)'+query,params).fetchone()[0]
         page=max(0,min(args.get('page',0,type=int),(count-1)//60))
         rows=db.execute('select rowid as id,rel,day,size,present,mark,digest,(select status from favorites f where f.digest=media.digest) favorite'+query+' order by '+order+',rel desc,rowid limit 60 offset ?',params+(page*60,))
-        return jsonify(items=[dict(r) for r in rows],count=count,page=page,stats=[v or 0 for v in stats])
+        return jsonify(kind=args.get('kind','all'),items=[dict(r) for r in rows],count=count,page=page,stats=[v or 0 for v in stats])
 
 @app.get('/file/<int:key>/<digest>')
 def media(key,digest):

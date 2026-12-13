@@ -110,6 +110,9 @@ aside{overflow-y:auto;scrollbar-width:thin}
 @keyframes cleanSweep{from{transform:translateX(-90%)}to{transform:translateX(90%)}}
 @keyframes cleanPulse{0%{box-shadow:0 0 0 0 #30866665}90%,100%{box-shadow:0 0 0 6px #30866600}}
 @media(prefers-reduced-motion:reduce){#cleanPanel #cleanFill{transition:none}#cleanPanel[data-phase=running] #cleanDot,#cleanPanel[data-phase=running] #cleanTrack:after{animation:none}}
+nav>.flex{flex-wrap:wrap}
+#kind{cursor:pointer;min-width:106px}
+#kind:has(option:checked:not([value="all"])){color:#145c47;background:#e7f2eb;border-color:#8bb8a5;font-weight:600}
 </style>
 <aside><div class="logo"><span class="iris"></span>拾光</div><div id="nav" style="display:contents"></div><button id="pickFolder"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18"/></svg>相册与文件夹<b id="folderTotal"></b></button><div id="quick"></div><div class="end"></div><small>存储位置</small><button id="open">电脑原片目录 ↗</button><button id="bind">绑定移动硬盘</button></aside>
 <dialog id="folders" aria-label="相册与文件夹"><div id="folderHead"><div class="flex"><h2>相册与文件夹</h2><div><button id="allFolders">全部照片</button><button id="folderClose" aria-label="关闭">✕</button></div></div>
@@ -131,7 +134,7 @@ aside{overflow-y:auto;scrollbar-width:thin}
 <div><span id="folderName"></span><strong id="folderCount"></strong></div>
 <small>进度条仅统计当前目录。其他目录会依次扫描，整批总数尚未确定。</small>
 </section><div hidden id="notice"></div>
-<nav><input type="search" id="search" placeholder="搜索月份、文件名或相册"><div class="flex"><select id="sort"><option value="new">最新优先</option><option value="arrival">按入库顺序</option><option value="old">最早优先</option><option value="big">文件从大到小</option></select><button id="all" class="outline">全选本页</button><button class="danger" id="review" hidden>删除筛选结果</button></div></nav>
+<nav><input type="search" id="search" placeholder="搜索月份、文件名或相册"><div class="flex"><select id="sort" aria-label="排序"><option value="new">最新优先</option><option value="arrival">按入库顺序</option><option value="old">最早优先</option><option value="big">文件从大到小</option></select><select id="kind" aria-label="筛选媒体类型" title="筛选媒体类型"><option value="all">全部类型</option><option value="photo">仅照片</option><option value="video">仅视频</option></select><button id="all" class="outline">全选本页</button><button class="danger" id="review" hidden>删除筛选结果</button></div></nav>
 <section id="empty" hidden><div class="art"><div></div><div></div><div></div></div><h2 id="emptyTitle"></h2><p id="hint"></p><button id="first" class="primary">首次导入</button></section>
 <div id="keys">W A S D 移动　·　1 确认删除　·　2 待定　·　重复 1 / 2 撤销　·　3 加入手机收藏　·　空格多选　·　Enter 预览</div><div id="grid"></div><div class="flex" id="pages" hidden><button id="prev">← 上一页</button><span id="page"></span><button id="next">下一页 →</button></div>
 </main>
@@ -190,11 +193,20 @@ window.onunhandledrejection=e=>alert(e.reason.message)
 Object.entries(views).forEach(([k,v],i)=>{
  const b=document.createElement('button');b.id='v'+k
  b.innerHTML='<svg class="icon" viewBox="0 0 24 24"><path d="'+icons[i]+'"/></svg>'+v+'<b></b>'
- b.onclick=()=>switchView(k);$('nav').append(b)
+ b.onclick=()=>{
+  if(k==='video'||k==='all')setKind(k==='video'?'video':'all')
+  switchView(k==='video'?'all':k)
+ };$('nav').append(b)
 })
 let folder='',tree='0',albums=[],mode='0',listingTicket=0
 const albumName=path=>({'DCIM/Camera':'相机','Pictures/WeiXin':'微信图片','tencent/MicroMsg/WeiXin':'微信旧目录','Pictures/Screenshots':'截图 · Pictures','DCIM/Screenshots':'截图 · DCIM'}[path]||path.split('/').pop())
-const area=()=>({folder,tree})
+const kindLabel={all:'全部类型',photo:'仅照片',video:'仅视频'}
+function setKind(value){
+ $('kind').value=Object.hasOwn(kindLabel,value)?value:'all'
+ sessionStorage.setItem('albumKind',$('kind').value)
+}
+setKind(sessionStorage.getItem('albumKind')||'all')
+const area=()=>({folder,tree,kind:$('kind').value})
 const areaText=()=>folder+(tree==='1'?'（含子目录）':'')
 function chooseAlbum(path='',recursive='0'){
  if(moving)return
@@ -399,8 +411,11 @@ function focusTile(){
 function samePhoto(a,b){
  return a && b && a.id===b.id && a.digest===b.digest && a.rel===b.rel
 }
-function getPage(index){
- return api('/photos?'+new URLSearchParams({...area(),view,page:index,q:$('search').value,sort:$('sort').value}))
+async function getPage(index){
+ const scope=area()
+ const result=await api('/photos?'+new URLSearchParams({...scope,view,page:index,q:$('search').value,sort:$('sort').value}))
+ if((result.kind||'all')!==scope.kind)throw Error('筛选未生效，请刷新拾光')
+ return result
 }
 // Find the exact original even if imports changed its page or a filter shrank.
 async function locate(anchor,guess,delta){
@@ -495,7 +510,7 @@ function tagTile(b,r){
  }
  const tag=b.querySelector('i')
  tag.dataset.mark=r.mark
- tag.textContent=({'delete':'确认删除',maybe:'待定','仅电脑':'旧版清理'})[r.mark]||(!r.present?'仅电脑':/\.(mp4|mov|mkv|avi|webm)$/i.test(r.rel)?'▶ 视频':'')
+ tag.textContent=({'delete':'确认删除',maybe:'待定','仅电脑':'旧版清理'})[r.mark]||(!r.present?'仅电脑':/\.(mp4|mov|3gp|webm|mkv|avi|m4v|mpg|mts)$/i.test(r.rel)?'▶ 视频':'')
  tag.hidden=!tag.textContent
 }
 function collect(items){
@@ -503,7 +518,7 @@ function collect(items){
  if(!items.length||!items[0]||moving||$('heart').disabled)return
  writing=writing.then(async()=>{
   const result=await api('/action/favorite',{...region,scope:'selected',items})
-  if(folder!==region.folder||tree!==region.tree)return
+  if(folder!==region.folder||tree!==region.tree||$('kind').value!==region.kind)return
   const hashes=new Set(items.map(r=>r.digest))
   for(const row of [...data.items,...viewRows])if(hashes.has(row.digest))row.favorite='queued'
   data.items.forEach((r,i)=>tagTile($('grid').children[i],r))
@@ -529,7 +544,7 @@ function single(kind){
  const region=area()
  writing=writing.then(async()=>{
   const v=await api('/action/mark',{...region,scope:'selected',items:[r],mark:value})
-  if(folder!==region.folder||tree!==region.tree)return
+  if(folder!==region.folder||tree!==region.tree||$('kind').value!==region.kind)return
   $('vmarked').lastChild.textContent=v.marked||''
   $('vmaybe').lastChild.textContent=v.maybe||''
   if(viewer.open)dirty=true
@@ -566,9 +581,10 @@ async function load(){
 function render(d){
  data=d;page=d.page
  const [count,bytes,phone,pending,maybe,legacy]=d.stats;cursor=Math.max(0,Math.min(cursor,d.items.length-1))
- for(const k in views)$('v'+k).classList.toggle('on',view===k)
+ const active=view==='all'&&$('kind').value==='video'?'video':view
+ for(const k in views)$('v'+k).classList.toggle('on',active===k)
  $('vmarked').lastChild.textContent=pending||''
- $('title').textContent=folder&&view==='all'?albumName(folder):views[view]
+ $('title').textContent=folder&&view==='all'?albumName(folder):views[active]
  $('summary').textContent='本地相册　/　'+count.toLocaleString()+' 项　·　'+size(bytes)+(count!==d.count?'　/　匹配 '+d.count.toLocaleString()+' 项':'')
  $('vmaybe').lastChild.textContent=maybe||''
  const favorites=d.stats[6]||0,queued=d.stats[7]||0
@@ -583,9 +599,9 @@ function render(d){
  $('review').textContent=(folder?'删除目录内筛选结果（':'删除全部筛选结果（')+d.count+'）'
  $('notice').hidden=true
  $('all').disabled=!d.items.length
- $('empty').hidden=!!d.count;$('first').hidden=!!count||!!folder
- $('emptyTitle').textContent=count||folder?'没有匹配的照片':'把手机里的时光，存到 电脑'
- $('hint').textContent=count||folder?'试试其他月份或相册':'USB 连接手机并选择「传输文件」。首次复制可见媒体，之后只补新增与变化。'
+ $('empty').hidden=!!d.count;$('first').hidden=!!count||!!folder||$('kind').value!=='all'
+ $('emptyTitle').textContent=count||folder||$('kind').value!=='all'?($('kind').value==='video'?'没有匹配的视频':'没有匹配的照片'):'把手机里的时光，存到 电脑'
+ $('hint').textContent=count||folder||$('kind').value!=='all'?'试试切换媒体类型、月份或相册':'USB 连接手机并选择「传输文件」。首次复制可见媒体，之后只补新增与变化。'
  $('grid').replaceChildren()
  d.items.forEach((r,i)=>{
    const b=document.createElement('button');b.className='tile';b.dataset.id=r.id;b.title=r.rel
@@ -604,6 +620,14 @@ function render(d){
 $('prev').onclick=()=>{cursor=0;move(-1)}
 $('next').onclick=()=>{cursor=data.items.length-1;move(1)}
 $('search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{page=0;chosen.clear();load()},230)}
+$('kind').onchange=()=>{
+ clearTimeout(timer);hidePhotoMenu()
+ setKind($('kind').value)
+ chosen.clear();page=0;cursor=0;viewRows=[];data={items:[],count:0}
+ $('grid').replaceChildren();$('bar').hidden=true;$('review').hidden=true
+ $('kind').blur()
+ load()
+}
 $('sort').value=localStorage.getItem('albumOrder')||'new'
 $('sort').onchange=()=>{localStorage.setItem('albumOrder',$('sort').value);page=0;cursor=0;load()}
 $('all').onclick=()=>{data.items.forEach(r=>chosen.set(r.id,r));paint()}
@@ -635,7 +659,7 @@ async function checkDelete(filter,items=[...chosen.values()],label='跨页所选
  if(ticket!==seq)return
  review=result
  token=review.token
- $('details').textContent=(folder?areaText()+' · ':'全图库 · ')+(filter?views[view]+' · 全部匹配页':label)+'，共 '+review.count+' 项（'+size(review.size)+'）'+(review.maybe?'，含待定 '+review.maybe+' 项':'')
+ $('details').textContent=(folder?areaText()+' · ':'全图库 · ')+kindLabel[$('kind').value]+' · '+(filter?views[view]+' · 全部匹配页':label)+'，共 '+review.count+' 项（'+size(review.size)+'）'+(review.maybe?'，含待定 '+review.maybe+' 项':'')
  document.querySelector('input[value=both]').disabled=!review.phone
  document.querySelector('input[value=phone]').disabled=!review.phone
  const def=review.phone?(view==='legacy'?'phone':'both'):'pc'
@@ -813,7 +837,7 @@ photoMenu.onclick=async e=>{
  const region=area()
  writing=writing.then(async()=>{
   const counts=await api('/action/mark',{...region,scope:'selected',items,mark:value})
-  if(folder!==region.folder||tree!==region.tree)return
+  if(folder!==region.folder||tree!==region.tree||$('kind').value!==region.kind)return
   const ids=new Set(items.map(item=>item.id))
   for(const item of [...data.items,...viewRows,...items])if(ids.has(item.id))item.mark=value
   $('vmarked').lastChild.textContent=counts.marked||''

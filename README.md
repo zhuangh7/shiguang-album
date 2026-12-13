@@ -32,6 +32,10 @@ py -3 -m venv .venv
 - **文件夹（含子目录）**会同时显示下级目录的内容。选择范围后，搜索、翻页、标记筛选和批量删除都会沿用该范围。
 - 切换相册会清空临时多选，保留已保存的标记。刷新当前标签页会记住目录。点击顶部「返回全部照片」可退出当前范围。
 
+在排序右侧选择「全部类型」「仅照片」或「仅视频」。可叠加相册、搜索和标记筛选。切换类型会回到第一页并清空临时多选，已保存的标记保留。删除全部筛选结果时，确认框会显示类型和范围。
+
+类型按扩展名判断。动态照片 LIVP 归入照片，XMP 和 AAE 附属文件仅在「全部类型」中显示。
+
 ## 导入卡住时
 
 导入由独立进程读取手机。页面显示 USB 读取速度、距上次进展的时间和本轮系统 MTP 超时次数。这个计数来自 Windows 驱动日志，可能包含其他设备。
@@ -75,6 +79,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe testfav.py
 .\.venv\Scripts\python.exe deletecheck.py
 .\.venv\Scripts\python.exe foldercheck.py
+.\.venv\Scripts\python.exe kindcheck.py
 .\.venv\Scripts\python.exe guardcheck.py
 .\.venv\Scripts\python.exe concurrentcheck.py
 ```
