@@ -1587,7 +1587,7 @@ function showProgress(s){
  const stalled=importing&&age>=30
  const warning=s.usb===false||stalled&&(!listing||s.driver>0||age>=s.limit*.8)
  $('progressBox').dataset.warn=warning
- $('jobTitle').textContent=label+' · '+(s.usb===false?'连接中断':m?'检查与复制':step?'正在写入':listing?'等待读取目录':s.message.startsWith('按日期')?'整理顺序':'准备中')
+ $('jobTitle').textContent=label+' · '+(s.usb===false?'连接中断':m?'检查与复制':step?'正在写入':listing?(s.message.startsWith('列出 ')?'整理目录':'等待读取目录'):s.message.startsWith('按日期')?'整理顺序':'准备中')
  $('totals').textContent='已用时 '+duration(elapsed)
  $('folderName').textContent=m?m[1]:step?'Pictures / 拾光收藏':s.message
  const bar=$('folderBar')
@@ -1600,7 +1600,7 @@ function showProgress(s){
  }else{
   bar.firstChild.style.width=''
   bar.removeAttribute('aria-valuenow')
-  $('folderCount').textContent=step?'第 '+step[1]+' / '+step[2]+' 项':listing?'等待 '+duration(age):''
+  $('folderCount').textContent=step?'第 '+step[1]+' / '+step[2]+' 项':listing?'距上次进展 '+duration(age):''
  }
  const remain=duration(Math.max(0,(s.limit||90)-age))
  const info=m?m[4]+' · '+(age>3?0:s.speed||0)+' MB/s'+(camera?'':' · 进度仅统计当前目录'):listing&&importing?'大目录可能需要几分钟。若仍无进展，约 '+remain+'后转入待补扫':fav?'写入后会逐项核验，完成后可继续导入':'正在准备手机文件，完成后可再次导入'
@@ -1616,10 +1616,16 @@ function diagnostics(s){
  $('missed').hidden=!rows.length
  $('missed').querySelector('summary').textContent=rows.length+(live?' 个其他目录待处理':' 个目录待补扫 · 展开查看')
  $('retryList').replaceChildren()
+ if(rows.length){
+  const tip=document.createElement('small')
+  tip.textContent='以下目录当前未在扫描。导入相机只检查 DCIM/Camera，其他目录可单独补扫。'
+  $('retryList').append(tip)
+ }
  for(const [path,reason] of rows){
   const row=document.createElement('div'),label=document.createElement('span'),btn=document.createElement('button')
   row.className='flex';row.style.marginTop='10px'
-  label.textContent=path+' · '+reason;label.style.overflowWrap='anywhere'
+  label.textContent=path+' · '+(reason==='尚未扫描'?reason:'上次记录　'+reason)
+  label.style.overflowWrap='anywhere'
   btn.className='outline';btn.disabled=s.busy;btn.textContent='单独补扫'
   btn.onclick=async()=>{btn.disabled=true;try{await api('/action/rescan',{path,...importOptions()});await poll()}catch(e){btn.disabled=false;alert(e.message)}}
   row.append(label,btn);$('retryList').append(row)

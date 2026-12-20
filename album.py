@@ -388,7 +388,8 @@ def guarded_import(db,only=None,timeout=90,list_timeout=None):
                 threading.Thread(target=events,args=(proc,q),daemon=True).start()
                 samples=collections.deque()
                 offset=0
-            report('读取目录 '+base+' · 等待手机响应')
+            phase='连接手机'
+            report('连接手机 · '+base)
             last=time.monotonic()
             limit=timeout
             with lock: state.update(directory=base,progressAt=time.time(),speed=0,limit=limit)
@@ -405,11 +406,15 @@ def guarded_import(db,only=None,timeout=90,list_timeout=None):
                     try: event=q.get(timeout=.5)
                     except ipc.Empty:
                         if time.monotonic()-last>=limit:
-                            raise TimeoutError(f'{limit} 秒无进展')
+                            raise TimeoutError(f'{phase} · {limit} 秒无进展')
                         continue
                     kind=event[0]
                     if kind=='error': raise RuntimeError(event[1])
-                    if kind=='ready': ready=True
+                    if kind=='ready':
+                        ready=True
+                        phase='打开目录'
+                        limit=list_timeout
+                        with lock: state.update(message='读取目录 '+base+' · 正在打开目录',limit=limit)
                     else: offset=event[-1]
                     last=time.monotonic()
                     samples.append((last,offset))
@@ -418,14 +423,17 @@ def guarded_import(db,only=None,timeout=90,list_timeout=None):
                         state.update(progressAt=time.time(),speed=round((offset-samples[0][1])/max(.5,last-samples[0][0])/1048576,1))
                     if kind=='progress':
                         # Shell FolderItems.Count may block until the entire MTP listing is ready.
-                        limit=list_timeout if event[1].startswith(('读取目录 ','列出 ')) else timeout
+                        phase=('等待目录列表' if event[1].startswith('读取目录 ') else
+                               '枚举目录' if event[1].startswith('列出 ') else
+                               '按日期排序' if event[1].startswith('按日期排序 ') else '检查或传输文件')
+                        limit=list_timeout if phase in ('等待目录列表','枚举目录') else timeout
                         with lock: state.update(message=event[1],limit=limit)
                         counters=re.search(r'已检查 (\d+) · 新增 (\d+) · 异常 (\d+)$',event[1])
                         if counters: tally=list(map(int,counters.groups()))
                     if kind!='done': continue
                     counts,children,failed=event[1]
                     if counts: tally=counts
-                    if failed: todo[base]='有文件读取失败'
+                    if failed: todo[base]=time.strftime('%Y-%m-%d %H:%M:%S · 有文件读取失败')
                     else: todo.pop(base,None)
                     for child in children: todo.setdefault(child,'尚未扫描')
                     queue[:0]=[child for child in children if child not in queue]
@@ -433,7 +441,7 @@ def guarded_import(db,only=None,timeout=90,list_timeout=None):
                     break
             except (RuntimeError,OSError) as exc:
                 stop()
-                todo[base]=str(exc)[:200]
+                todo[base]=time.strftime('%Y-%m-%d %H:%M:%S · ')+str(exc)[:200]
                 log('待补扫 '+base+' '+todo[base])
                 stalled+=1
                 if not ready or stalled>=3:
@@ -443,7 +451,10 @@ def guarded_import(db,only=None,timeout=90,list_timeout=None):
     finally:
         stop()
     msg='已检查 {} · 新增 {} · 文件异常 {}'.format(*tally)
-    if todo: msg+=f' · {len(todo)} 个目录待补扫'
+    if todo:
+        if only and not any(path==parent or path.startswith(parent+'/') for parent in only for path in todo):
+            msg+=f' · 另有 {len(todo)} 个其他目录待补扫'
+        else: msg+=f' · {len(todo)} 个目录待补扫'
     log(msg)
     return msg
 

@@ -51,6 +51,10 @@ def run(root):
         run_import = env['guarded_import']
         print(run_import(db, ['DCIM', 'Pictures', 'Movies', 'Download'], timeout=3, list_timeout=5))
         assert list(env['pending']()) == ['Pictures']
+        reason=env['pending']()['Pictures']
+        assert reason.endswith('打开目录 · 5 秒无进展') and reason[:4].isdigit()
+        assert '其他目录待补扫' in run_import(db,['DCIM/Camera'],timeout=3,list_timeout=5)
+        assert env['pending']()['Pictures']==reason
         assert count() == 3
         (root / 'stall').rename(root / 'clear')
         env = fixture(root)
