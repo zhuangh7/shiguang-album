@@ -20,7 +20,12 @@ with tempfile.TemporaryDirectory() as td:
  print('PASS 7 page sizes')
  calls=[]
  env['guarded_import']=lambda db,only,timeout,list_timeout:calls.append((only,timeout,list_timeout))
- env['start']=lambda job,importing:job(None)
+ scopes=[]
+ def start(job,importing,scope):
+  assert importing
+  scopes.append(scope)
+  job(None)
+ env['start']=start
  def post(act,payload):
   return c.post('/action/'+act,base_url=base,json=payload,headers={'Origin':base,'X-Album':'1'}).status_code
  assert post('import',{})==200
@@ -29,5 +34,6 @@ with tempfile.TemporaryDirectory() as td:
  assert post('rescan',dict(path='Pictures',idleSeconds=240,listSeconds=720))==200
  assert post('import',dict(idleSeconds=-100))==400
  assert post('camera',dict(listSeconds=60))==400
+ assert scopes==['import','camera','rescan']
  assert calls==[(None,90,360),(['DCIM/Camera'],135,480),(['Pictures'],240,720)]
  print('PASS all import options, bounds')

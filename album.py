@@ -391,7 +391,7 @@ def guarded_import(db,only=None,timeout=90,list_timeout=None):
             report('读取目录 '+base+' · 等待手机响应')
             last=time.monotonic()
             limit=timeout
-            with lock: state.update(progressAt=time.time(),speed=0,limit=limit)
+            with lock: state.update(directory=base,progressAt=time.time(),speed=0,limit=limit)
             try:
                 proc.stdin.write(json.dumps([base,tally,base in explicit or base not in SOURCES])+'\n')
                 proc.stdin.flush()
@@ -756,10 +756,51 @@ def sample_resources():
     except Exception:
         resources={'level':0}
 
+import ctypes as ct, uuid
+def usb_present():
+    guid='6ac27878-a6fa-4155-ba85-f98f491d4f33'
+    cls=ct.create_string_buffer(uuid.UUID(guid).bytes_le)
+    cfg=ct.windll.cfgmgr32
+    length=ct.c_ulong()
+    if cfg.CM_Get_Device_Interface_List_SizeW(ct.byref(length),cls,None,0):return None
+    buffer=ct.create_unicode_buffer(length.value)
+    if cfg.CM_Get_Device_Interface_ListW(cls,None,buffer,length,0):return None
+    for name in buffer[:].split(chr(0)):
+        if not name:continue
+        path='::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'+chr(92)+name.lower()
+        if hashlib.sha256(path.encode()).hexdigest()==DEVICE:return True
+    return False
+
+
+def last_import():
+    try:
+        with (ROOT/'导入记录.log').open('rb') as stream:
+            stream.seek(max(0,stream.seek(0,2)-65536))
+            for line in reversed(stream.read().decode('utf8','replace').splitlines()):
+                if line[20:].startswith('已检查 '):
+                    return dict(message=line[20:],at=time.mktime(time.strptime(line[:19],'%Y-%m-%d %H:%M:%S')))
+    except (OSError,ValueError):
+        pass
+
+def phone_watch():
+    # Windows device interfaces remain queryable while an MTP listing blocks.
+    previous=None
+    while True:
+        try: present=usb_present()
+        except Exception: present=None
+        with lock:
+            state['usb']=present
+            if present is True and previous is False:
+                favorite_retry.set()
+            if present is not None: previous=present
+        time.sleep(2)
+
 @app.get('/state')
 def status():
     version=catalog_version()
-    with lock: return jsonify(**state,resources=resources,version=version,bound=(ROOT/'备份盘.txt').exists())
+    with closing(open_reader()) as db:
+        total,waiting=db.execute("select count(*),coalesce(sum(status='queued'),0) from favorites f where exists(select 1 from media m where m.digest=f.digest)").fetchone()
+    with lock: return jsonify(**state,model=MODEL,phoneFavorites=[total,waiting],resources=resources,version=version,bound=(ROOT/'备份盘.txt').exists())
 
 def report(message):
     with lock: state.update(message=message)
@@ -767,7 +808,7 @@ def report(message):
 # Guard only the confirmed rows while cleanup runs. Never expand a running batch.
 cleanup_ids=set()
 
-def start(job,importing=False,cleaning=(),task='write'):
+def start(job,importing=False,cleaning=(),task='write',scope=''):
     def worker():
         global last_drive
         pythoncom.CoInitialize()
@@ -779,11 +820,18 @@ def start(job,importing=False,cleaning=(),task='write'):
             pythoncom.CoUninitialize()
         with lock:
             cleanup_ids.clear()
-            if importing: last_drive=None
+            if importing:
+                last_drive=None
+                state['lastImport']=dict(scope=scope,message=message,at=time.time(),problem=state.get('skipped',{}).get(state.get('directory')) if scope=='camera' else None)
+                if not message.startswith('任务中止') and state.get('directory') not in state.get('skipped',{}):
+                    favorite_retry.set()
+            if task=='favorites':
+                state['favoriteError']=message if message.startswith('任务中止') else ''
             state.update(task='',busy=False,message=message,revision=state['revision']+1)
     with lock:
         if state['busy']: abort(409)
-        if importing: state.update(progressAt=None)
+        state.update(scope=scope,started=time.time(),directory='',progressAt=None)
+        if task=='favorites':state['favoriteError']=''
         cleanup_ids.update(r['id'] for r in cleaning)
         state.update(task='cleanup' if cleaning else 'import' if importing else task,
                      busy=True,message='正在连接设备…')
@@ -844,7 +892,7 @@ catalog_epoch=None
 catalog_pages=collections.OrderedDict()
 
 def open_reader():
-    db=sqlite3.connect((ROOT/'目录.sqlite').as_uri()+'?mode=ro',uri=True,
+    db=sqlite3.connect((ROOT/'目录.sqlite').absolute().as_uri()+'?mode=ro',uri=True,
                        timeout=8,check_same_thread=False)
     db.row_factory=sqlite3.Row
     return db
@@ -1025,7 +1073,7 @@ def action_api(action):
                 path=data.get('path')
                 if not isinstance(path,str) or path not in pending(): abort(400)
                 only=[path]
-            start(lambda db:guarded_import(db,only,timeout=idle_wait,list_timeout=listing_wait),True)
+            start(lambda db:guarded_import(db,only,timeout=idle_wait,list_timeout=listing_wait),True,scope=action)
         elif action=='favorite':
             if data.get('scope')!='selected': abort(400)
             with db:
@@ -1037,8 +1085,10 @@ def action_api(action):
             favorite_retry.set()
             return jsonify(ok=True,count=queued_count(db))
         elif action=='retryFavorites':
-            with db:
-                db.execute("update favorites set status='queued' where digest in (select digest from media)")
+            if not data.get('pendingOnly'):
+                with db:
+                    db.execute("update favorites set status='queued' where digest in (select digest from media)")
+            state['favoriteError']=''
             favorite_retry.set()
             return jsonify(ok=True,count=queued_count(db))
         elif action=='mark':
@@ -1110,7 +1160,7 @@ def monitor():
             with lock,closing(database()) as db:
                 if state['busy']: continue
                 batch=db.execute("select max(rowid),count(*) from favorites where status='queued' and digest in (select digest from media)").fetchone()
-                if batch[1] and (tuple(batch)!=failed_batch or favorite_retry.is_set()):
+                if state.get('usb') is not False and batch[1] and (tuple(batch)!=failed_batch or favorite_retry.is_set()):
                     favorite_retry.clear()
                     failed_batch=tuple(batch)
                     start(lambda db:sync_favorites(db,connect(),report),task='favorites')
@@ -1123,7 +1173,7 @@ def monitor():
             with lock:
                 if state['busy']: continue
                 if drive and last_drive!=drive:
-                    start(lambda db:mirror(db,Path(drive),report))
+                    start(lambda db:mirror(db,Path(drive),report),task='backup')
                 last_drive=drive
         except Exception as exc: report(str(exc))
 
@@ -1141,11 +1191,12 @@ if __name__=='__main__':
     configure()
     with closing(database()) as db,db:
         db.execute("update media set mark='' where mark not in ('','仅电脑','delete','maybe')")
-    state.update(skipped=pending())
+    state.update(skipped=pending(),lastImport=last_import())
     catalog_reader=open_reader()
     threading.Thread(target=sample_resources,daemon=True).start()
     logging.getLogger('werkzeug').setLevel(logging.ERROR)
     server=make_server('127.0.0.1',PORT,app,threaded=True)
+    threading.Thread(target=phone_watch,daemon=True).start()
     threading.Thread(target=monitor,daemon=True).start()
     if '--background' not in sys.argv: webbrowser.open('http://'+HOST+'/')
     print('拾光运行中。关闭此窗口会停止服务，请等待传输完成。')

@@ -198,6 +198,29 @@ nav>.flex{flex-wrap:wrap}
 #traceRows .traceSlow{color:#aa481b;font-weight:600}
 #prefPanel2 .prefNote{font-variant-numeric:tabular-nums}
 @media(max-width:480px){.logTicks span:nth-child(4){visibility:hidden}}
+#phoneBadge{display:inline-flex;align-items:center;gap:8px;color:#5c6964;font-size:13px;padding:8px 13px;background:#eeefeb;border-radius:22px}
+#phoneBadge:before{content:'';width:8px;height:8px;border-radius:50%;background:currentColor}
+#phoneBadge[data-kind=online]{background:#e1f1e7;color:#17664d}
+#phoneBadge[data-kind=warn]{background:#fff0da;color:#935719}
+#devicePanel{margin-top:15px;border:1px solid #dce5de;border-radius:15px;background:#fff;overflow:hidden;font-size:13px;color:#4c625a}
+#devicePanel:has(>#status[hidden]):has(>#progressBox[hidden]):has(>#favoriteInfo[hidden]):has(>#lastImport[hidden]){display:none}
+#devicePanel #status,#lastImport{margin:0;padding:12px 17px;border:0;font-size:13px;line-height:1.6}
+#devicePanel #favoriteInfo{margin:0;padding:11px 17px;border-radius:0;background:#f3f6f3;color:#40594d;flex-wrap:wrap}
+#devicePanel #favoriteInfo[data-error=true]{color:#8b471a;background:#fff3e3}
+#devicePanel #retryFav{padding:6px 11px;font-size:12px}
+#devicePanel #progressBox{margin:0;border:0;border-radius:0;background:linear-gradient(110deg,#eef7f1,#fbfdfa);padding:16px 18px}
+#devicePanel #progressBox[data-warn=true]{background:#fff6e6;color:#805116}
+#progressBox #jobTitle{font-size:15px}
+#devicePanel #folderBar{height:6px;appearance:none;background:#dce7de;border:0;border-radius:8px;overflow:hidden;position:relative;margin:13px 0}
+#folderBar span{display:block;height:100%;background:#22836a;border-radius:8px;transition:width .3s}
+#folderBar.wait span{width:29%;position:absolute;animation:usbWait 1.6s ease-in-out infinite alternate}
+#progressBox[data-warn=true] #folderBar span{background:#c28a39}
+#folderCount,#totals{font-variant-numeric:tabular-nums}
+#cameraOnly.running,#import.running{opacity:1;background:#e0efe7;color:#17634d;border-color:transparent}
+.running:before{content:'';display:inline-block;width:11px;height:11px;margin-right:7px;vertical-align:-1px;border-radius:50%;border:2px solid #8db9a6;border-top-color:#17634d;animation:usbSpin .9s linear infinite}
+@keyframes usbSpin{to{transform:rotate(360deg)}}
+@keyframes usbWait{from{left:0}to{left:71%}}
+@media(prefers-reduced-motion:reduce){#folderBar.wait span,.running:before{animation:none}}
 </style>
 <aside><div class="sideScroll"><div class="logo"><span class="iris"></span>拾光</div><div id="nav" style="display:contents"></div><button id="pickFolder"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18"/></svg>相册与文件夹<b id="folderTotal"></b></button><div id="quick"></div><div class="end"></div><small>存储位置</small><button id="open">电脑原片目录 ↗</button><button id="bind">绑定移动硬盘</button></div><button id="settingsBtn" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>设置</button></aside>
 <dialog id="prefs" aria-labelledby="prefTitle">
@@ -212,10 +235,19 @@ nav>.flex{flex-wrap:wrap}
 </dialog>
 <dialog id="folders" aria-label="相册与文件夹"><div id="folderHead"><div class="flex"><h2>相册与文件夹</h2><div><button id="allFolders">全部照片</button><button id="folderClose" aria-label="关闭">✕</button></div></div>
 <div class="flex"><div><button id="albumTab">相册</button><button id="treeTab">文件夹（含子目录）</button></div><input id="folderSearch" type="search" placeholder="查找相册名称或路径"></div></div><div id="folderCards"></div></dialog>
-<main><div id="locationBar" hidden><button id="here"></button><span>仅在此范围内筛选</span><button id="leaveFolder">返回全部照片　×</button></div><header><div><h1 id="title">全部照片</h1><div class="sub" id="summary"></div></div><div class="flex" style="flex-wrap:wrap"><button id="cameraOnly" class="primary" title="只扫描 DCIM/Camera，自动跳过已入库的原片">↓　导入相机</button><button id="import" class="outline">扫描全部目录</button>
+<main><div id="locationBar" hidden><button id="here"></button><span>仅在此范围内筛选</span><button id="leaveFolder">返回全部照片　×</button></div><header><div><h1 id="title">全部照片</h1><div class="sub" id="summary"></div></div><div class="flex" style="flex-wrap:wrap"><span id="phoneBadge">检测手机中</span><button id="cameraOnly" class="primary" title="只扫描 DCIM/Camera，自动跳过已入库的原片">↓　导入相机</button><button id="import" class="outline">扫描全部目录</button>
 </div></header>
-<div id="favoriteInfo" hidden><span id="favNote"></span><button class="outline" id="retryFav">核对并补齐</button></div><div id="status">正在读取图库…</div>
-<div id="telemetry" hidden style="color:#397061;font-size:13px;margin:10px 0"></div>
+<section id="devicePanel" aria-label="设备与任务">
+<section id="progressBox" hidden>
+<div><strong id="jobTitle" role="status"></strong><span id="totals"></span></div>
+<div id="folderBar" role="progressbar" aria-label="任务进度"><span></span></div>
+<div><span id="folderName"></span><strong id="folderCount"></strong></div>
+<small id="telemetry"></small>
+</section>
+<div id="status">正在读取图库…</div>
+<div id="lastImport" hidden></div>
+<div id="favoriteInfo" hidden><span id="favNote"></span><button class="outline" id="retryFav">核对并补齐</button></div>
+</section>
 <details id="missed" hidden style="margin:14px 0;padding:13px 16px;border-radius:12px;background:#faf0df;color:#764716">
 <summary style="cursor:pointer"></summary><div id="retryList"></div></details>
 <section id="cleanPanel" hidden aria-label="清理进度">
@@ -224,12 +256,7 @@ nav>.flex{flex-wrap:wrap}
  <div class="cleanFoot"><span id="cleanCount"></span><span id="cleanHint" hidden>可继续挑片，新标记留待下次确认</span><span id="cleanRest"></span></div>
  <div id="cleanError" hidden></div>
 </section>
-<section id="progressBox" hidden>
-<div><strong>本次导入</strong><span id="totals"></span></div>
-<progress id="folderBar" aria-label="当前目录进度"></progress>
-<div><span id="folderName"></span><strong id="folderCount"></strong></div>
-<small>进度条仅统计当前目录。其他目录会依次扫描，整批总数尚未确定。</small>
-</section><div hidden id="notice"></div>
+<div hidden id="notice"></div>
 <nav><input type="search" id="search" placeholder="搜索月份、文件名或相册"><div class="flex"><select id="sort" aria-label="排序"><option value="new">最新优先</option><option value="arrival">按入库顺序</option><option value="old">最早优先</option><option value="big">文件从大到小</option></select><select id="kind" aria-label="筛选媒体类型" title="筛选媒体类型"><option value="all">全部类型</option><option value="photo">仅照片</option><option value="video">仅视频</option></select><button id="all" class="outline">全选本页</button><button class="danger" id="review" hidden>删除筛选结果</button></div></nav>
 <section id="empty" hidden><div class="art"><div></div><div></div><div></div></div><h2 id="emptyTitle"></h2><p id="hint"></p><button id="first" class="primary">首次导入</button></section>
 <div id="pagerRow"><div id="keys">W A S D 移动　·　1 确认删除　·　2 待定　·　重复 1 / 2 撤销　·　3 加入手机收藏　·　空格多选　·　Enter 预览</div><form class="pager" id="topPager" aria-label="顶部翻页" hidden></form></div><div id="grid"></div><form class="pager" id="pages" aria-label="底部翻页" hidden></form>
@@ -1299,7 +1326,8 @@ function collect(items){
   for(const row of [...data.items,...viewRows])if(hashes.has(row.digest))row.favorite='queued'
   data.items.forEach((r,i)=>tagTile($('grid').children[i],r))
   $('favoriteInfo').hidden=false
-  $('favNote').textContent='♥ '+result.count+' 项待写入手机 Pictures / 拾光收藏，USB 空闲后自动处理。'
+  $('favNote').textContent='拾光收藏 · '+result.count+' 项待写入，正在更新队列…'
+  poll()
   for(const r of items)chosen.delete(r.id)
   paint()
   if(!viewer.open)await load()
@@ -1308,7 +1336,7 @@ function collect(items){
 }
 $('heart').onclick=()=>collect([viewRows[current]])
 $('collect').onclick=()=>collect([...chosen.values()])
-$('retryFav').onclick=async()=>{await api('/action/retryFavorites',{});await load()}
+$('retryFav').onclick=async()=>{await api('/action/retryFavorites',{pendingOnly:$('retryFav').dataset.pending==='true'});await poll();await load()}
 function single(kind){
  const r=viewer.open?viewRows[current]:data.items[cursor]
  if(!r||moving)return
@@ -1364,12 +1392,8 @@ function render(d){
  $('title').textContent=folder&&view==='all'?albumName(folder):views[active]
  $('summary').textContent='本地相册　/　'+count.toLocaleString()+' 项　·　'+size(bytes)+(count!==d.count?'　/　匹配 '+d.count.toLocaleString()+' 项':'')
  $('vmaybe').lastChild.textContent=maybe||''
- const favorites=d.stats[6]||0,queued=d.stats[7]||0
- $('vfavorites').lastChild.textContent=favorites||''
- $('favoriteInfo').hidden=view!=='favorites'&&!queued
- $('retryFav').hidden=!!folder||!favorites
- $('retryFav').disabled=busy
- $('favNote').textContent='手机 Pictures / 拾光收藏 · '+favorites+' 项，'+queued+' 项待写入。'+(queued?'连接手机后自动尝试，失败可点核对并补齐。':'仅补缺失项。')
+ $('vfavorites').lastChild.textContent=d.stats[6]||''
+ favoriteStatus()
  $('vlegacy').hidden=!legacy
  $('vlegacy').lastChild.textContent=legacy||''
  $('review').hidden=!['marked','maybe','legacy'].includes(view)||!d.count
@@ -1457,8 +1481,16 @@ $('remove').onclick=async()=>{
   viewer.close();chosen.clear();paint();await poll()
  }finally{$('confirm').close()}
 }
-$('cameraOnly').onclick=async()=>{await api('/action/camera',importOptions());poll()}
-$('first').onclick=$('import').onclick=async()=>{await api('/action/import',importOptions());poll()}
+async function requestImport(scope){
+ if(busy)return
+ for(const k of ['cameraOnly','import','first'])$(k).disabled=true
+ const btn=$(scope==='camera'?'cameraOnly':'import')
+ btn.classList.add('running');btn.textContent='正在启动…'
+ try{await api('/action/'+scope,importOptions())}
+ finally{await poll()}
+}
+$('cameraOnly').onclick=()=>requestImport('camera')
+$('first').onclick=$('import').onclick=()=>requestImport('import')
 $('open').onclick=()=>api('/action/open',{})
 $('bind').onclick=async()=>{
  const drives=await api('/drives'),keys=Object.keys(drives)
@@ -1504,39 +1536,85 @@ function showCleanup(s){
  $('cleanError').textContent=stopped?s.message:''
  return true
 }
+let deviceState=null
+const duration=n=>Math.floor(n/60)+' 分 '+String(n%60).padStart(2,'0')+' 秒'
+function phoneBadge(s){
+ const badge=$('phoneBadge')
+ badge.dataset.kind=s.usb===true?'online':s.usb===false?'warn':''
+ badge.textContent=s.usb===true?(s.busy&&/已检查|写入拾光收藏/.test(s.message)?'手机传输中':'USB 已识别'):s.usb===false?'手机未连接':'检测手机中'
+ badge.title=(s.model||'手机')+' · Windows 设备识别状态，文件访问还需要解锁并选择传输文件'
+}
+function favoriteStatus(s=deviceState||{}){
+ const [count,queued]=s.phoneFavorites||[data?.stats?.[6]||0,data?.stats?.[7]||0]
+ const active=s.busy&&s.task==='favorites'
+ const error=queued&&!s.busy&&s.favoriteError
+ $('favoriteInfo').hidden=!count||(!queued&&view!=='favorites')
+ $('favoriteInfo').dataset.error=!!error
+ const hint=!queued?'已全部核验':active?'正在核验与补齐':s.usb===false?'等待手机连接':s.busy?(s.task==='import'?'导入结束后自动尝试写入':'等待当前任务结束'):error?'写入未完成，请解锁并确认文件传输后重试':s.usb===true?'等待自动写入':'等待设备检测'
+ $('favNote').textContent='拾光收藏　'+count+' 项'+(queued?' · '+queued+' 项待写入':'')+'　'+hint
+ $('favNote').title=error||'手机 Pictures / 拾光收藏'
+ $('retryFav').hidden=!!s.busy||s.usb===false||(!error&&!!queued&&view!=='favorites')
+ $('retryFav').disabled=!!s.busy
+ $('retryFav').dataset.pending=!!queued
+ $('retryFav').textContent=queued?'重试待写入':'核对并补齐'
+}
 function showProgress(s){
- if(showCleanup(s)){
-  $('progressBox').hidden=true
-  $('status').hidden=true
-  return
+ deviceState=s
+ phoneBadge(s);favoriteStatus(s)
+ const importing=s.busy&&s.task==='import',fav=s.busy&&s.task==='favorites'
+ const camera=importing&&(s.scope==='camera'||(!s.scope&&s.message.includes('DCIM/Camera')))
+ const label=camera?'相机导入':s.scope==='rescan'?'目录补扫':importing?'全部目录扫描':fav?'收藏写入':s.task==='cleanup'?'清理':s.task==='backup'?'硬盘备份':'当前任务'
+ for(const [id,normal,active] of [['cameraOnly','↓　导入相机',camera],['import','扫描全部目录',importing&&s.scope==='import']]){
+  const btn=$(id)
+  btn.classList.toggle('running',active)
+  btn.textContent=active?(camera?'相机导入中':'扫描中'):normal
+  btn.title=s.busy?label+'进行中，完成后可再次导入':id==='cameraOnly'?'只扫描 DCIM/Camera，自动跳过已入库的原片':'扫描全部目录'
  }
- const match=s.message.match(/^(.+?) · (\d+)\/(\d+) · (已检查 .+)$/)
- const visible=s.busy && !!match
- $('progressBox').hidden=!visible
- $('status').hidden=visible
- if(!visible)return
- const [,name,position,total,summary]=match
- $('totals').textContent=summary
- $('folderName').textContent='当前目录　'+name
- $('folderCount').textContent=position+' / '+total+'　'+(100*position/total).toFixed(1)+'%'
- $('folderBar').max=Number(total)
- $('folderBar').value=Number(position)
+ const last=s.lastImport
+ $('lastImport').hidden=!last||importing||last.message===s.message
+ if(last)$('lastImport').textContent='上次导入 · '+new Date(last.at*1000).toLocaleTimeString('zh-CN',{hour12:false})+'　'+(last.problem?'相机未完成 · '+last.problem:last.message)
+ const clean=showCleanup(s)
+ $('progressBox').hidden=!(importing||fav)
+ $('status').hidden=clean||importing||fav||(!s.busy&&s.message==='准备就绪'&&!!last)
+ if(!s.busy&&last?.problem&&last.message===s.message)$('status').textContent='相机未完成 · '+last.problem+'，可重新导入'
+ if(!importing&&!fav)return
+ const m=s.message.match(/^(.+?) · (\d+)\/(\d+) · (已检查 .+)$/)
+ const step=fav&&s.message.match(/^写入拾光收藏 · (\d+)\/(\d+)/)
+ const listing=/^(读取目录 |列出 )/.test(s.message)
+ const now=Date.now()/1000
+ const age=Math.max(0,Math.floor(now-(s.progressAt||s.started||now)))
+ const elapsed=Math.max(0,Math.floor(now-(s.started||now)))
+ const stalled=importing&&age>=30
+ const warning=s.usb===false||stalled&&(!listing||s.driver>0||age>=s.limit*.8)
+ $('progressBox').dataset.warn=warning
+ $('jobTitle').textContent=label+' · '+(s.usb===false?'连接中断':m?'检查与复制':step?'正在写入':listing?'等待读取目录':s.message.startsWith('按日期')?'整理顺序':'准备中')
+ $('totals').textContent='已用时 '+duration(elapsed)
+ $('folderName').textContent=m?m[1]:step?'Pictures / 拾光收藏':s.message
+ const bar=$('folderBar')
+ bar.classList.toggle('wait',!m)
+ if(m){
+  const percent=Math.min(100,100*Number(m[2])/Math.max(1,Number(m[3])))
+  bar.firstChild.style.width=percent+'%'
+  bar.setAttribute('aria-valuenow',Math.round(percent))
+  $('folderCount').textContent=m[2]+' / '+m[3]+'　'+percent.toFixed(1)+'%'
+ }else{
+  bar.firstChild.style.width=''
+  bar.removeAttribute('aria-valuenow')
+  $('folderCount').textContent=step?'第 '+step[1]+' / '+step[2]+' 项':listing?'等待 '+duration(age):''
+ }
+ const remain=duration(Math.max(0,(s.limit||90)-age))
+ const info=m?m[4]+' · '+(age>3?0:s.speed||0)+' MB/s'+(camera?'':' · 进度仅统计当前目录'):listing&&importing?'大目录可能需要几分钟。若仍无进展，约 '+remain+'后转入待补扫':fav?'写入后会逐项核验，完成后可继续导入':'正在准备手机文件，完成后可再次导入'
+ $('telemetry').textContent=(warning?'请检查 USB 连接，解锁手机并选择「传输文件」。':'')+info+(stalled&&!listing?' · '+age+' 秒无进展':'')+(importing&&s.driver?' · MTP 超时 '+s.driver+' 次':'')
 }
 let retryKey=''
 function diagnostics(s){
- const live=s.busy&&s.task==='import'&&s.progressAt
- const box=$('telemetry')
- box.hidden=!live
- if(live){
-  const age=Math.max(0,Math.floor(Date.now()/1000-s.progressAt))
-  box.textContent='USB 读取 '+(age>3?0:s.speed)+' MB/s　·　最后进展 '+age+' 秒前　·　系统 MTP 超时 '+(s.driver??'未知')+' 次　·　'+(/^(读取目录 |列出 )/.test(s.message)&&s.limit>=240?'读取目录列表，最长等待 '+(s.limit/60)+' 分钟':(s.limit||90)+' 秒无进展自动跳过')
- }
- const rows=Object.entries(s.skipped||{})
+ const live=s.busy&&s.task==='import'
+ const rows=Object.entries(s.skipped||{}).filter(([path])=>!live||path!==s.directory)
  const key=JSON.stringify([rows,s.busy,live?true:false])
  if(key===retryKey)return
  retryKey=key
  $('missed').hidden=!rows.length
- $('missed').querySelector('summary').textContent=rows.length+(live?' 个目录待处理':' 个目录待补扫 · 展开查看')
+ $('missed').querySelector('summary').textContent=rows.length+(live?' 个其他目录待处理':' 个目录待补扫 · 展开查看')
  $('retryList').replaceChildren()
  for(const [path,reason] of rows){
   const row=document.createElement('div'),label=document.createElement('span'),btn=document.createElement('button')
@@ -1568,6 +1646,7 @@ async function poll(){
  }catch(e){
   if(ticket!==cleanRequest)return
   $('cleanPanel').hidden=true;$('progressBox').hidden=true;$('status').hidden=false
+  $('phoneBadge').textContent='服务重连中';$('phoneBadge').dataset.kind='warn'
   $('status').textContent='暂时无法获取进度，正在重试…'
  }finally{
   if(ticket===cleanRequest)cleanTimer=setTimeout(poll,!$('cleanPanel').hidden&&$('cleanPanel').dataset.phase==='running'?650:1800)
