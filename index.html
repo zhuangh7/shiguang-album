@@ -221,6 +221,16 @@ nav>.flex{flex-wrap:wrap}
 @keyframes usbSpin{to{transform:rotate(360deg)}}
 @keyframes usbWait{from{left:0}to{left:71%}}
 @media(prefers-reduced-motion:reduce){#folderBar.wait span,.running:before{animation:none}}
+#grid{user-select:none}
+#grid img{-webkit-user-drag:none}
+#grid .tile.selected em{background:#126b55;border-color:#fff;font-weight:bold}
+#grid .tile.selected:after{content:'';position:absolute;inset:0;pointer-events:none;background:#167a601c;border-radius:inherit}
+#lasso{position:fixed;z-index:50;pointer-events:none;border:1.5px solid #128362;background:#1ca77b23;border-radius:5px;box-shadow:inset 0 0 0 1px #ffffff80}
+body.selecting,body.selecting *{cursor:crosshair!important;user-select:none}
+body.selecting #bar{pointer-events:none;z-index:51}
+#bar #mark{background:#ffe6db;color:#8c301b;font-weight:600}
+#bar #mark:hover{background:#ffd3bf}
+#bar kbd{font:inherit;font-size:12px;opacity:.8;margin-right:6px}
 </style>
 <aside><div class="sideScroll"><div class="logo"><span class="iris"></span>拾光</div><div id="nav" style="display:contents"></div><button id="pickFolder"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18"/></svg>相册与文件夹<b id="folderTotal"></b></button><div id="quick"></div><div class="end"></div><small>存储位置</small><button id="open">电脑原片目录 ↗</button><button id="bind">绑定移动硬盘</button></div><button id="settingsBtn" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>设置</button></aside>
 <dialog id="prefs" aria-labelledby="prefTitle">
@@ -259,9 +269,10 @@ nav>.flex{flex-wrap:wrap}
 <div hidden id="notice"></div>
 <nav><input type="search" id="search" placeholder="搜索月份、文件名或相册"><div class="flex"><select id="sort" aria-label="排序"><option value="new">最新优先</option><option value="arrival">按入库顺序</option><option value="old">最早优先</option><option value="big">文件从大到小</option></select><select id="kind" aria-label="筛选媒体类型" title="筛选媒体类型"><option value="all">全部类型</option><option value="photo">仅照片</option><option value="video">仅视频</option></select><button id="all" class="outline">全选本页</button><button class="danger" id="review" hidden>删除筛选结果</button></div></nav>
 <section id="empty" hidden><div class="art"><div></div><div></div><div></div></div><h2 id="emptyTitle"></h2><p id="hint"></p><button id="first" class="primary">首次导入</button></section>
-<div id="pagerRow"><div id="keys">W A S D 移动　·　1 确认删除　·　2 待定　·　重复 1 / 2 撤销　·　3 加入手机收藏　·　空格多选　·　Enter 预览</div><form class="pager" id="topPager" aria-label="顶部翻页" hidden></form></div><div id="grid"></div><form class="pager" id="pages" aria-label="底部翻页" hidden></form>
+<div id="pagerRow"><div id="keys">拖动框选　·　Shift 追加　·　Ctrl 反选　·　Esc 取消框选　·　1 标记删除　·　2 待定　·　3 手机收藏　·　W A S D 移动　·　空格多选　·　Enter 预览</div><form class="pager" id="topPager" aria-label="顶部翻页" hidden></form></div><div id="grid"></div><form class="pager" id="pages" aria-label="底部翻页" hidden></form>
 </main>
-<footer hidden id="bar"><span id="selected"></span><button id="clear">取消选择</button><button id="undo">撤销标记</button><button id="mark">标删除</button><button id="later">标待定</button><button id="collect">♡ 加入手机收藏</button><button id="removeSelected" class="danger">删除所选</button></footer>
+<div id="lasso" hidden aria-hidden="true"></div>
+<footer hidden id="bar"><span id="selected"></span><button id="clear">取消选择</button><button id="undo">撤销标记</button><button id="mark"><kbd>1</kbd>标记删除</button><button id="later"><kbd>2</kbd>待定</button><button id="collect">♡ 加入手机收藏</button><button id="removeSelected" class="danger">删除所选</button></footer>
 <dialog id="preview" aria-label="原片预览">
   <div class="viewerTop">
     <strong id="caption"></strong><span id="detailsPhoto"></span>
@@ -420,12 +431,110 @@ $('folderClose').onclick=()=>$('folders').close()
 function switchView(k){clearTimeout(timer);$('review').hidden=true;cursor=0;view=k;chosen.clear();$('search').value='';page=rememberedPage();load()}
 function url(r){return '/file/'+r.id+'/'+r.digest}
 function toggle(r){chosen.has(r.id)?chosen.delete(r.id):chosen.set(r.id,r);paint()}
-function paint(){
- $('bar').hidden=!chosen.size
- $('selected').textContent='已选 '+chosen.size+' 项 · '+size([...chosen.values()].reduce((a,r)=>a+r.size,0))
+const gridBox=$('grid'),lassoBox=$('lasso')
+let selecting=null
+function drawSelection(){
+ const s=selecting
+ if(!s?.active)return
+ const x=s.x+scrollX,y=s.y+scrollY
+ const left=Math.min(x,s.startX),top=Math.min(y,s.startY)
+ const right=Math.max(x,s.startX),bottom=Math.max(y,s.startY)
+ const visibleTop=Math.max(0,top-scrollY)
+ Object.assign(lassoBox.style,{left:left-scrollX+'px',top:visibleTop+'px',width:Math.max(1,right-left)+'px',
+  height:Math.max(1,Math.min(innerHeight,bottom-scrollY)-visibleTop)+'px'})
+ const hits=s.tiles.filter(({rect})=>rect.left<=right&&rect.right>=left&&rect.top<=bottom&&rect.bottom>=top)
+ const signature=hits.map(t=>t.row.id).join(',')
+ if(signature===s.signature)return
+ s.signature=signature
+ s.selection=new Map(s.extend?chosen:[])
+ for(const {row} of hits){
+  if(s.toggle&&chosen.has(row.id))s.selection.delete(row.id)
+  else s.selection.set(row.id,row)
+ }
+ paint(s.selection)
+}
+function selectionFrame(now){
+ const s=selecting
+ if(!s?.active)return
+ s.frame=0
+ const band=Math.min(72,innerHeight*.15)
+ const edge=s.y<band?s.y-band:s.y>innerHeight-band?s.y-innerHeight+band:0
+ const before=scrollY
+ if(edge){
+  const elapsed=Math.min(35,now-(s.last||now-16))
+  const speed=Math.sign(edge)*Math.min(1,Math.abs(edge)/band)**2
+  window.scrollBy({top:Math.sign(edge)*Math.max(1,Math.round(Math.abs(speed)*elapsed*1.25)),behavior:'instant'})
+ }
+ s.last=now
+ drawSelection()
+ if(before!==scrollY&&!s.frame)s.frame=requestAnimationFrame(selectionFrame)
+}
+function scheduleSelection(){
+ if(selecting?.active&&!selecting.frame)selecting.frame=requestAnimationFrame(selectionFrame)
+}
+function finishSelection(commit=false){
+ const s=selecting
+ if(!s)return
+ if(s.active&&commit)drawSelection()
+ selecting=null
+ if(!s.active)return
+ cancelAnimationFrame(s.frame)
+ if(gridBox.hasPointerCapture(s.id))gridBox.releasePointerCapture(s.id)
+ document.body.classList.remove('selecting')
+ lassoBox.hidden=true
+ if(commit&&s.selection){
+  chosen.clear()
+  for(const [id,item] of s.selection)chosen.set(id,item)
+ }
+ paint()
+}
+gridBox.addEventListener('dragstart',e=>e.preventDefault())
+gridBox.addEventListener('pointerdown',e=>{
+ if(e.button!==0||!e.isPrimary||e.pointerType==='touch'||moving||!data?.items.length||selecting)return
+ selecting={id:e.pointerId,x:e.clientX,y:e.clientY,startX:e.pageX,startY:e.pageY,
+  extend:e.shiftKey||e.ctrlKey||e.metaKey,toggle:e.ctrlKey||e.metaKey}
+})
+window.addEventListener('pointermove',e=>{
+ const s=selecting
+ if(!s||s.id!==e.pointerId)return
+ if(!(e.buttons&1)){finishSelection();return}
+ if(!s.active){
+  if(Math.hypot(e.clientX-s.x,e.clientY-s.y)<6)return
+  gridBox.setPointerCapture(s.id)
+  s.active=true
+  s.tiles=[...gridBox.children].map((tile,i)=>{
+   const r=tile.getBoundingClientRect()
+   return {row:data.items[i],rect:{left:r.left+scrollX,right:r.right+scrollX,top:r.top+scrollY,bottom:r.bottom+scrollY}}
+  })
+  document.body.classList.add('selecting')
+  lassoBox.hidden=false
+ }
+ s.x=e.clientX;s.y=e.clientY
+ scheduleSelection()
+})
+window.addEventListener('pointerup',e=>{
+ if(selecting?.id!==e.pointerId)return
+ selecting.x=e.clientX;selecting.y=e.clientY
+ finishSelection(true)
+})
+for(const name of ['pointercancel','lostpointercapture']){
+ window.addEventListener(name,e=>{if(selecting?.id===e.pointerId)finishSelection()})
+}
+window.addEventListener('scroll',scheduleSelection,{passive:true})
+for(const name of ['blur','resize'])window.addEventListener(name,()=>finishSelection())
+window.addEventListener('keydown',e=>{
+ if(!selecting?.active)return
+ if(e.key==='Escape')finishSelection()
+ e.preventDefault();e.stopImmediatePropagation()
+},true)
+
+function paint(selection=chosen){
+ $('bar').hidden=!selection.size
+ $('selected').textContent='已选 '+selection.size+' 项 · '+size([...selection.values()].reduce((a,r)=>a+r.size,0))
  for(const b of $('grid').children){
-   const selected=chosen.has(+b.dataset.id);b.classList.toggle('selected',selected)
-   b.querySelector('em').textContent=selected?'✓':''
+   const selected=selection.has(+b.dataset.id);b.classList.toggle('selected',selected)
+   const check=b.querySelector('em')
+   if(!!check.textContent!==selected)check.textContent=selected?'✓':''
  }
  const fav=(viewRows[current]||data.items[current])?.favorite
  $('heart').dataset.state=fav||''
@@ -1369,6 +1478,7 @@ document.addEventListener('keydown',e=>{
   e.preventDefault()
   if(e.repeat)return
   if(key===' ')toggle(viewer.open?viewRows[current]:data.items[cursor])
+  else if(!viewer.open&&chosen.size){mark(key==='1'?'delete':'maybe');return}
   else single(key==='1'?'delete':'maybe')
   if(!viewer.open)focusTile()
   return
@@ -1384,6 +1494,7 @@ async function load(){
  render(d)
 }
 function render(d){
+ finishSelection()
  data=d;page=d.page;rememberPage()
  const [count,bytes,phone,pending,maybe,legacy]=d.stats;cursor=Math.max(0,Math.min(cursor,d.items.length-1))
  const active=view==='all'&&$('kind').value==='video'?'video':view
@@ -1434,9 +1545,17 @@ $('sort').value=localStorage.getItem('albumOrder')||'new'
 $('sort').onchange=()=>{localStorage.setItem('albumOrder',$('sort').value);page=rememberedPage();cursor=0;load()}
 $('all').onclick=()=>{data.items.forEach(r=>chosen.set(r.id,r));paint()}
 $('clear').onclick=()=>{chosen.clear();paint()}
-async function mark(value){
- await writing
- await api('/action/mark',{...area(),scope:'selected',items:[...chosen.values()],mark:value});chosen.clear();await load()
+function mark(value){
+ const items=[...chosen.values()],region=area()
+ if(!items.length)return
+ writing=writing.then(async()=>{
+  await api('/action/mark',{...region,scope:'selected',items,mark:value})
+  for(const item of items)if(chosen.get(item.id)===item)chosen.delete(item.id)
+  paint()
+  if(viewer.open)dirty=true
+  else await load()
+ }).catch(e=>alert(e.message))
+ return writing
 }
 $('mark').onclick=()=>mark('delete');$('later').onclick=()=>mark('maybe');$('undo').onclick=()=>mark('')
 let review
@@ -1648,7 +1767,7 @@ async function poll(){
  diagnostics(s)
  $('bind').textContent=s.bound?'更换备份盘':'绑定移动硬盘'
  for(const k of ['import','cameraOnly','first','review','bind','removeSelected','retryFav'])$(k).disabled=busy
- if(photoMenu.hidden && !viewer.open && !moving && !$('confirm').open && (rev!==s.revision || (busy && !page && !document.activeElement.closest('.tile') && !chosen.size && !document.querySelector('dialog[open]') && Date.now()-(window.lastSync||0)>9000))){if(rev!==undefined&&rev!==s.revision)refreshFolders();rev=s.revision;window.lastSync=Date.now();await load()}
+ if(!selecting && photoMenu.hidden && !viewer.open && !moving && !$('confirm').open && (rev!==s.revision || (busy && !page && !document.activeElement.closest('.tile') && !chosen.size && !document.querySelector('dialog[open]') && Date.now()-(window.lastSync||0)>9000))){if(rev!==undefined&&rev!==s.revision)refreshFolders();rev=s.revision;window.lastSync=Date.now();await load()}
  }catch(e){
   if(ticket!==cleanRequest)return
   $('cleanPanel').hidden=true;$('progressBox').hidden=true;$('status').hidden=false
