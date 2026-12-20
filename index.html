@@ -269,7 +269,7 @@ body.selecting #bar{pointer-events:none;z-index:51}
 <div hidden id="notice"></div>
 <nav><input type="search" id="search" placeholder="搜索月份、文件名或相册"><div class="flex"><select id="sort" aria-label="排序"><option value="new">最新优先</option><option value="arrival">按入库顺序</option><option value="old">最早优先</option><option value="big">文件从大到小</option></select><select id="kind" aria-label="筛选媒体类型" title="筛选媒体类型"><option value="all">全部类型</option><option value="photo">仅照片</option><option value="video">仅视频</option></select><button id="all" class="outline">全选本页</button><button class="danger" id="review" hidden>删除筛选结果</button></div></nav>
 <section id="empty" hidden><div class="art"><div></div><div></div><div></div></div><h2 id="emptyTitle"></h2><p id="hint"></p><button id="first" class="primary">首次导入</button></section>
-<div id="pagerRow"><div id="keys">拖动框选　·　Shift 追加　·　Ctrl 反选　·　Esc 取消框选　·　1 标记删除　·　2 待定　·　3 手机收藏　·　W A S D 移动　·　空格多选　·　Enter 预览</div><form class="pager" id="topPager" aria-label="顶部翻页" hidden></form></div><div id="grid"></div><form class="pager" id="pages" aria-label="底部翻页" hidden></form>
+<div id="pagerRow"><div id="keys">Ctrl 单击多选　·　Shift 单击连选　·　拖动框选（Shift 追加 / Ctrl 反选）　·　Esc 取消框选　·　1 标记删除　·　2 待定　·　3 手机收藏　·　W A S D 移动　·　空格多选　·　Enter 预览</div><form class="pager" id="topPager" aria-label="顶部翻页" hidden></form></div><div id="grid"></div><form class="pager" id="pages" aria-label="底部翻页" hidden></form>
 </main>
 <div id="lasso" hidden aria-hidden="true"></div>
 <footer hidden id="bar"><span id="selected"></span><button id="clear">取消选择</button><button id="undo">撤销标记</button><button id="mark"><kbd>1</kbd>标记删除</button><button id="later"><kbd>2</kbd>待定</button><button id="collect">♡ 加入手机收藏</button><button id="removeSelected" class="danger">删除所选</button></footer>
@@ -430,7 +430,29 @@ $('folderClose').onclick=()=>$('folders').close()
 
 function switchView(k){clearTimeout(timer);$('review').hidden=true;cursor=0;view=k;chosen.clear();$('search').value='';page=rememberedPage();load()}
 function url(r){return '/file/'+r.id+'/'+r.digest}
-function toggle(r){chosen.has(r.id)?chosen.delete(r.id):chosen.set(r.id,r);paint()}
+let rangeAnchor=null
+function toggle(r){
+ rangeAnchor=r.id
+ if(chosen.has(r.id))chosen.delete(r.id)
+ else chosen.set(r.id,r)
+ paint()
+}
+function clickTile(e,row,index){
+ if(e.shiftKey){
+  const anchor=data.items.findIndex(item=>item.id===rangeAnchor)
+  if(anchor<0)rangeAnchor=row.id
+  const from=anchor<0?index:anchor
+  for(let i=Math.min(from,index);i<=Math.max(from,index);i++){
+   const item=data.items[i]
+   chosen.set(item.id,item)
+  }
+  paint()
+  return
+ }
+ if(e.ctrlKey||e.metaKey||e.target.tagName==='EM')return toggle(row)
+ rangeAnchor=row.id
+ preview(index)
+}
 const gridBox=$('grid'),lassoBox=$('lasso')
 let selecting=null
 function drawSelection(){
@@ -483,6 +505,7 @@ function finishSelection(commit=false){
  document.body.classList.remove('selecting')
  lassoBox.hidden=true
  if(commit&&s.selection){
+  rangeAnchor=null
   chosen.clear()
   for(const [id,item] of s.selection)chosen.set(id,item)
  }
@@ -1495,6 +1518,7 @@ async function load(){
 }
 function render(d){
  finishSelection()
+ rangeAnchor=null
  data=d;page=d.page;rememberPage()
  const [count,bytes,phone,pending,maybe,legacy]=d.stats;cursor=Math.max(0,Math.min(cursor,d.items.length-1))
  const active=view==='all'&&$('kind').value==='video'?'video':view
@@ -1526,7 +1550,7 @@ function render(d){
    b.onpointerenter=pumpThumbs
    b.querySelector('span').textContent=r.day+'　'+size(r.size)
    b.oncontextmenu=e=>showPhotoMenu(e,r,i)
-   b.onclick=e=>e.target.tagName==='EM'?toggle(r):preview(i)
+   b.onclick=e=>clickTile(e,r,i)
    $('grid').append(b)
  })
  pagerUI();paint();warmPages()
@@ -1544,7 +1568,7 @@ $('kind').onchange=()=>{
 $('sort').value=localStorage.getItem('albumOrder')||'new'
 $('sort').onchange=()=>{localStorage.setItem('albumOrder',$('sort').value);page=rememberedPage();cursor=0;load()}
 $('all').onclick=()=>{data.items.forEach(r=>chosen.set(r.id,r));paint()}
-$('clear').onclick=()=>{chosen.clear();paint()}
+$('clear').onclick=()=>{rangeAnchor=null;chosen.clear();paint()}
 function mark(value){
  const items=[...chosen.values()],region=area()
  if(!items.length)return
